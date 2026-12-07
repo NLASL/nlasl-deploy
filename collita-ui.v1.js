@@ -3160,6 +3160,7 @@ async function mostrarSembraCereal(campanya) {
             html += '<button class="btn btn-primary" onclick="obrirModalSembra()">➕ Nova sembra</button>';
             html += '<button class="btn btn-info" onclick="copiarSembraCampanyaAnterior()">📋 Copiar de la campanya anterior</button>';
         }
+        html += '<button class="btn btn-secondary" onclick="imprimirSembraCereal()">🖨️ Imprimir PDF</button>';
         html += '<button class="btn btn-secondary" onclick="tipusCollitaActual=\'cereal\';mostrarVista_Entrades()">← Tornar</button>';
         html += '</div></div>';
 
@@ -3168,6 +3169,12 @@ async function mostrarSembraCereal(campanya) {
         html += '<select onchange="mostrarSembraCereal(this.value)" style="padding:6px;border-radius:4px;border:1px solid #ddd;">' + opcionsCampanya(campanya) + '</select></div>';
         html += '<div style="color:#555;">Total sembrat: <strong>' + fmtHaSembra(totalHa) + ' ha</strong> · ' + sembraCereal.length + ' parcel·les/recintes</div>';
         html += '</div>';
+
+        // Bloc imprimible: capçalera només visible en imprimir + avisos + taula
+        html += '<div id="sembra-imprimible">';
+        html += '<div class="sembra-print-header"><h2 style="margin:0 0 4px 0;">🌱 Quadern de Camp — Sembra de cereal i pèsol</h2>' +
+                '<p style="margin:0 0 12px 0;color:#555;">Campanya ' + campanya + ' · ' + fmtHaSembra(totalHa) + ' ha · Generat el ' +
+                new Date().toLocaleDateString('ca-ES') + '</p></div>';
 
         if (hiHaProvisional) {
             html += '<div style="background:#fff3cd;border-left:4px solid #f39c12;padding:8px 12px;margin-bottom:12px;border-radius:4px;font-size:13px;">ℹ️ Hi ha files amb origen <strong>SEMBRA</strong> (sembra real, pendent de contrastar amb la DUN definitiva).</div>';
@@ -3180,7 +3187,7 @@ async function mostrarSembraCereal(campanya) {
             html += '<div class="table-container"><table class="data-table" style="width:100%;">';
             html += '<thead><tr><th>Finca</th><th>SIGPAC</th><th style="text-align:right;">Superfície (ha)</th><th>Reg</th>' +
                     '<th>Data sembra</th><th style="text-align:right;">Dosi (kg/ha)</th><th style="text-align:right;">Llavor (kg)</th>' +
-                    '<th>Origen</th><th>Observacions</th><th>Accions</th></tr></thead><tbody>';
+                    '<th>Origen</th><th>Observacions</th><th class="sembra-no-print">Accions</th></tr></thead><tbody>';
 
             Object.keys(grups).sort().forEach(function(k) {
                 const g = grups[k];
@@ -3200,7 +3207,7 @@ async function mostrarSembraCereal(campanya) {
                         '<td style="text-align:right;">' + (llavor !== null ? fmtKgSembra(llavor) : '—') + '</td>' +
                         '<td><span style="background:' + (r.origen === 'SEMBRA' ? '#fff3e0;color:#e65100' : '#e3f2fd;color:#1565c0') + ';padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;">' + escSembra(r.origen) + '</span></td>' +
                         '<td style="font-size:12px;color:#666;max-width:260px;">' + escSembra(r.observacions || '') + '</td>' +
-                        '<td style="white-space:nowrap;">' +
+                        '<td class="sembra-no-print" style="white-space:nowrap;">' +
                             (podeEditar ? '<button class="btn btn-sm btn-secondary" onclick="obrirModalSembra(\'' + r.id + '\')">✏️</button> ' +
                                           '<button class="btn btn-sm btn-danger" onclick="anularSembra(\'' + r.id + '\')" title="Anul·lar">🚫</button>' : '') +
                         '</td></tr>';
@@ -3210,6 +3217,7 @@ async function mostrarSembraCereal(campanya) {
                     '<td style="text-align:right;">' + fmtHaSembra(totalHa) + '</td><td colspan="7"></td></tr>';
             html += '</tbody></table></div>';
         }
+        html += '</div>'; // #sembra-imprimible
         html += '</div>';
         container.innerHTML = html;
 
@@ -3481,5 +3489,42 @@ async function copiarSembraCampanyaAnterior() {
         mostrarNotificacio('❌ Error: ' + error.message, 'error');
     }
 }
+
+// Impressió / PDF: només es veu el bloc #sembra-imprimible (sense menú, botons ni columna d'accions).
+// Al diàleg d'impressió cal triar «Desa com a PDF».
+(function injectarEstilsImpressioSembra() {
+    if (document.getElementById('estils-sembra-print')) return;
+    const style = document.createElement('style');
+    style.id = 'estils-sembra-print';
+    style.textContent = `
+        .sembra-print-header { display: none; }
+        @media print {
+            @page { size: A4 landscape; margin: 12mm; }
+            body.imprimint-sembra * { visibility: hidden !important; }
+            body.imprimint-sembra #sembra-imprimible,
+            body.imprimint-sembra #sembra-imprimible * { visibility: visible !important; }
+            body.imprimint-sembra #sembra-imprimible { position: absolute; left: 0; top: 0; width: 100%; }
+            body.imprimint-sembra .sembra-print-header { display: block !important; }
+            body.imprimint-sembra .sembra-no-print { display: none !important; }
+            body.imprimint-sembra #sembra-imprimible table { width: 100%; font-size: 11px; }
+            body.imprimint-sembra #sembra-imprimible tr { page-break-inside: avoid; }
+            body.imprimint-sembra #sembra-imprimible thead { display: table-header-group; }
+            body.imprimint-sembra #sembra-imprimible * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+        }
+    `;
+    document.head.appendChild(style);
+})();
+
+function imprimirSembraCereal() {
+    const titolOriginal = document.title;
+    document.title = 'Sembra_cereal_' + sembraCampanyaActiva;
+    document.body.classList.add('imprimint-sembra');
+    window.print();
+    setTimeout(function() {
+        document.body.classList.remove('imprimint-sembra');
+        document.title = titolOriginal;
+    }, 800);
+}
+window.imprimirSembraCereal = imprimirSembraCereal;
 
 console.log('✅ Sembra de cereal carregada');
