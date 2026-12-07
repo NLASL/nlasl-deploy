@@ -2710,6 +2710,7 @@ async function mostrarVistaCereal(container, campanyadefecte) {
     html += '<div style="margin-bottom:15px;border-bottom:2px solid #ddd;padding-bottom:10px;">';
     html += '<button class="btn btn-primary" onclick="obrirFormularICereal()" style="margin-right:10px;">➕ Nova Entrada</button>';
     html += '<button class="btn btn-success" onclick="mostrarLiquidacioCereal()" style="margin-right:10px;">💰 Liquidació</button>';
+    html += '<button class="btn btn-secondary" onclick="mostrarSembraCereal()" style="margin-right:10px;">🌱 Sembra</button>';
     html += '</div>';
 
     html += '<div id="bloc-filtres-cereal" style="display:flex;gap:15px;align-items:flex-end;margin-bottom:15px;flex-wrap:wrap;background:#f5f5f5;padding:12px;border-radius:8px;">';
@@ -3069,3 +3070,416 @@ async function mostrarLiquidacioCereal() {
         content.innerHTML = '<div style="color:red;padding:20px;">Error: ' + error.message + '</div>';
     }
 }
+
+// ============================================================
+// SEMBRA DE CEREAL (cereal_sembrat)
+// Alta, edició i anul·lació (eliminat = true, mai DELETE) de la sembra per
+// campanya. És la base del rendiment kg/ha de la comparativa de campanyes.
+// Requereix les columnes data_sembra i dosi_kg_ha (veure ALTER TABLE).
+// RLS: select admin/editor/soci; insert i update admin/editor.
+// ============================================================
+
+let sembraCampanyaActiva = null;
+let sembraCereal = [];        // files carregades de la campanya mostrada
+let sembraCatalegCache = null; // { cultius, finques, sigpacs }
+
+function escSembra(v) {
+    return String(v === null || v === undefined ? '' : v)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+// Clau de comparació: majúscules, sense accents, guionets i espais unificats
+function normSembra(s) {
+    return String(s || '')
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/[\u2010-\u2015\u2212]/g, '-')
+        .replace(/\s*-\s*/g, ' - ')
+        .replace(/\s+/g, ' ')
+        .trim().toUpperCase();
+}
+
+// Data 'YYYY-MM-DD' → 'dd/mm/yyyy' sense passar per Date (evita desfasaments de zona horària)
+function formatDataSembra(d) {
+    if (!d) return '—';
+    const p = String(d).slice(0, 10).split('-');
+    return p.length === 3 ? p[2] + '/' + p[1] + '/' + p[0] : d;
+}
+
+const fmtHaSembra = v => Number(v || 0).toLocaleString('ca-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtKgSembra = v => Math.round(Number(v || 0)).toLocaleString('ca-ES');
+
+async function mostrarSembraCereal(campanya) {
+    const container = document.getElementById('view-container');
+    if (!container) return;
+
+    campanya = parseInt(campanya)
+        || parseInt(document.getElementById('filtre-campanya-cereal')?.value)
+        || sembraCampanyaActiva || campanyaCerealActual || getCampanyaActual();
+    sembraCampanyaActiva = campanya;
+    campanyaCerealActual = campanya; // en tornar a Entrades es manté la campanya triada
+
+    container.innerHTML = '<p>⏳ Carregant sembra...</p>';
+
+    try {
+        const { data, error } = await supabaseClient
+            .from('cereal_sembrat')
+            .select('*')
+            .eq('campanya', campanya)
+            .eq('eliminat', false)
+            .order('cultiu').order('finca').order('sigpac');
+        if (error) throw error;
+        sembraCereal = data || [];
+
+        const podeEditar = hasPermission('update');
+        const podeCrear = hasPermission('insert');
+
+        // Agrupar per cultiu
+        const grups = {};
+        sembraCereal.forEach(function(r) {
+            const k = normSembra(r.cultiu);
+            if (!grups[k]) grups[k] = { nom: r.cultiu, files: [], ha: 0, llavor: 0, senseDosi: false };
+            const ha = Number(r.superficie_ha) || 0;
+            grups[k].files.push(r);
+            grups[k].ha += ha;
+            if (r.dosi_kg_ha) grups[k].llavor += ha * Number(r.dosi_kg_ha); else grups[k].senseDosi = true;
+        });
+        const totalHa = Object.values(grups).reduce(function(t, g) { return t + g.ha; }, 0);
+        const hiHaProvisional = sembraCereal.some(function(r) { return r.origen === 'SEMBRA'; });
+
+        let html = '<div class="vista-entrades">';
+        html += '<h2>🌾 Collita - Entrades</h2>';
+        html += '<div style="display:flex;gap:5px;margin-bottom:15px;">';
+        html += '<button onclick="tipusCollitaActual=\'fruita\';mostrarVista_Entrades();" style="padding:8px 20px;border:none;border-radius:6px 6px 0 0;cursor:pointer;font-weight:600;background:#e0e0e0;color:#555;">🍎 Fruita</button>';
+        html += '<button onclick="tipusCollitaActual=\'cereal\';mostrarVista_Entrades();" style="padding:8px 20px;border:none;border-radius:6px 6px 0 0;cursor:pointer;font-weight:600;background:#2d5016;color:white;">🌾 Cereal</button>';
+        html += '</div>';
+
+        html += '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:15px;">';
+        html += '<h3 style="margin:0;">🌱 Sembra de cereal i pèsol</h3>';
+        html += '<div style="display:flex;gap:8px;flex-wrap:wrap;">';
+        if (podeCrear) {
+            html += '<button class="btn btn-primary" onclick="obrirModalSembra()">➕ Nova sembra</button>';
+            html += '<button class="btn btn-info" onclick="copiarSembraCampanyaAnterior()">📋 Copiar de la campanya anterior</button>';
+        }
+        html += '<button class="btn btn-secondary" onclick="tipusCollitaActual=\'cereal\';mostrarVista_Entrades()">← Tornar</button>';
+        html += '</div></div>';
+
+        html += '<div style="display:flex;gap:15px;align-items:flex-end;margin-bottom:15px;flex-wrap:wrap;background:#f5f5f5;padding:12px;border-radius:8px;">';
+        html += '<div><label style="display:block;font-size:0.85em;margin-bottom:3px;"><strong>Campanya</strong></label>';
+        html += '<select onchange="mostrarSembraCereal(this.value)" style="padding:6px;border-radius:4px;border:1px solid #ddd;">' + opcionsCampanya(campanya) + '</select></div>';
+        html += '<div style="color:#555;">Total sembrat: <strong>' + fmtHaSembra(totalHa) + ' ha</strong> · ' + sembraCereal.length + ' parcel·les/recintes</div>';
+        html += '</div>';
+
+        if (hiHaProvisional) {
+            html += '<div style="background:#fff3cd;border-left:4px solid #f39c12;padding:8px 12px;margin-bottom:12px;border-radius:4px;font-size:13px;">ℹ️ Hi ha files amb origen <strong>SEMBRA</strong> (sembra real, pendent de contrastar amb la DUN definitiva).</div>';
+        }
+        html += '<div id="sembra-quadrament"></div>';
+
+        if (sembraCereal.length === 0) {
+            html += '<div style="text-align:center;padding:30px;color:#999;">No hi ha sembra registrada per la campanya ' + campanya + '</div>';
+        } else {
+            html += '<div class="table-container"><table class="data-table" style="width:100%;">';
+            html += '<thead><tr><th>Finca</th><th>SIGPAC</th><th style="text-align:right;">Superfície (ha)</th><th>Reg</th>' +
+                    '<th>Data sembra</th><th style="text-align:right;">Dosi (kg/ha)</th><th style="text-align:right;">Llavor (kg)</th>' +
+                    '<th>Origen</th><th>Observacions</th><th>Accions</th></tr></thead><tbody>';
+
+            Object.keys(grups).sort().forEach(function(k) {
+                const g = grups[k];
+                html += '<tr style="background:#e8f5e9;font-weight:700;"><td colspan="2">🌾 ' + escSembra(g.nom) + '</td>' +
+                        '<td style="text-align:right;">' + fmtHaSembra(g.ha) + '</td><td></td><td></td><td></td>' +
+                        '<td style="text-align:right;">' + (g.llavor > 0 ? fmtKgSembra(g.llavor) + (g.senseDosi ? ' ⚠️' : '') : '—') + '</td>' +
+                        '<td colspan="3"></td></tr>';
+                g.files.forEach(function(r) {
+                    const llavor = r.dosi_kg_ha ? Number(r.superficie_ha) * Number(r.dosi_kg_ha) : null;
+                    html += '<tr>' +
+                        '<td>' + escSembra(r.finca) + '</td>' +
+                        '<td style="font-family:monospace;font-size:12px;">' + escSembra(r.sigpac) + '</td>' +
+                        '<td style="text-align:right;">' + fmtHaSembra(r.superficie_ha) + '</td>' +
+                        '<td>' + (r.regadiu ? '💧' : '—') + '</td>' +
+                        '<td>' + formatDataSembra(r.data_sembra) + '</td>' +
+                        '<td style="text-align:right;">' + (r.dosi_kg_ha ? fmtKgSembra(r.dosi_kg_ha) : '—') + '</td>' +
+                        '<td style="text-align:right;">' + (llavor !== null ? fmtKgSembra(llavor) : '—') + '</td>' +
+                        '<td><span style="background:' + (r.origen === 'SEMBRA' ? '#fff3e0;color:#e65100' : '#e3f2fd;color:#1565c0') + ';padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;">' + escSembra(r.origen) + '</span></td>' +
+                        '<td style="font-size:12px;color:#666;max-width:260px;">' + escSembra(r.observacions || '') + '</td>' +
+                        '<td style="white-space:nowrap;">' +
+                            (podeEditar ? '<button class="btn btn-sm btn-secondary" onclick="obrirModalSembra(\'' + r.id + '\')">✏️</button> ' +
+                                          '<button class="btn btn-sm btn-danger" onclick="anularSembra(\'' + r.id + '\')" title="Anul·lar">🚫</button>' : '') +
+                        '</td></tr>';
+                });
+            });
+            html += '<tr style="border-top:3px solid #333;background:#f5f5f5;font-weight:700;"><td colspan="2">TOTAL ' + campanya + '</td>' +
+                    '<td style="text-align:right;">' + fmtHaSembra(totalHa) + '</td><td colspan="7"></td></tr>';
+            html += '</tbody></table></div>';
+        }
+        html += '</div>';
+        container.innerHTML = html;
+
+        mostrarQuadramentSembra(campanya, grups); // asíncron, no bloqueja la taula
+    } catch (error) {
+        console.error('Error carregant sembra:', error);
+        container.innerHTML = '<div style="color:red;padding:20px;">Error: ' + escSembra(error.message) +
+            '</div><button class="btn btn-secondary" onclick="tipusCollitaActual=\'cereal\';mostrarVista_Entrades()">← Tornar</button>';
+    }
+}
+
+// Contrast informatiu amb les hectàrees de parcelles (DUN) de la mateixa campanya.
+// No bloqueja res: parcelles pot estar incompleta o provisional.
+async function mostrarQuadramentSembra(campanya, grups) {
+    const div = document.getElementById('sembra-quadrament');
+    if (!div) return;
+    try {
+        const { data: parc, error } = await supabaseClient
+            .from('parcelles').select('cultiu, superficie').eq('campanya', campanya);
+        if (error) throw error;
+        const clau = s => normSembra(s).replace(/^PESOLS$/, 'PESOL');
+        const haParc = {};
+        (parc || []).forEach(function(p) {
+            const k = clau(p.cultiu);
+            haParc[k] = (haParc[k] || 0) + (Number(p.superficie) || 0);
+        });
+        const cultiusCereal = (sembraCatalegCache && sembraCatalegCache.cultius ? sembraCatalegCache.cultius : [])
+            .map(c => clau(c));
+        const claus = new Set([...Object.keys(grups).map(clau), ...cultiusCereal.filter(k => haParc[k])]);
+
+        const diferencies = [];
+        claus.forEach(function(k) {
+            const sem = (grups[k] || grups[Object.keys(grups).find(x => clau(x) === k)] || { ha: 0 }).ha;
+            const dun = haParc[k] || 0;
+            if (Math.abs(sem - dun) > 0.05) diferencies.push({ k, sem, dun });
+        });
+
+        if ((parc || []).length === 0) {
+            div.innerHTML = '<div style="background:#f5f5f5;border-radius:4px;padding:8px 12px;margin-bottom:12px;font-size:13px;color:#666;">ℹ️ Parcel·les no té dades per la campanya ' + campanya + ' (DUN pendent d\'importar): no es pot contrastar.</div>';
+        } else if (diferencies.length > 0) {
+            div.innerHTML = '<div style="background:#fff3cd;border-left:4px solid #f39c12;padding:8px 12px;margin-bottom:12px;border-radius:4px;font-size:13px;">' +
+                '⚠️ Diferències amb Parcel·les (DUN) — orientatiu: ' +
+                diferencies.map(d => '<strong>' + escSembra(d.k) + '</strong>: sembra ' + fmtHaSembra(d.sem) + ' ha · DUN ' + fmtHaSembra(d.dun) + ' ha').join(' · ') + '</div>';
+        } else {
+            div.innerHTML = '<div style="background:#e8f5e9;border-radius:4px;padding:8px 12px;margin-bottom:12px;font-size:13px;color:#2d5016;">✅ Les hectàrees quadren amb Parcel·les (DUN) per a tots els cultius.</div>';
+        }
+    } catch (error) {
+        console.warn('No s\'ha pogut contrastar la sembra amb parcelles:', error);
+    }
+}
+
+// Cultius (cultius_cereal), finques i SIGPAC ja usats, per als desplegables.
+// Les finques es prenen PRIMER de cereal_sembrat (guió llarg «–») perquè els noms coincideixin
+// amb els ja existents; les de parcelles només s'hi afegeixen si no són el mateix nom normalitzat.
+async function carregarCatalegSembra() {
+    const [rCult, rSem, rParc] = await Promise.all([
+        supabaseClient.from('cultius_cereal').select('nom').eq('actiu', true).order('nom'),
+        supabaseClient.from('cereal_sembrat').select('finca, sigpac').range(0, 999),
+        supabaseClient.from('parcelles').select('finca, sigpac').range(0, 999)
+    ]);
+    if (rCult.error) throw rCult.error;
+
+    const finques = new Map();
+    (rSem.data || []).forEach(f => { if (f.finca && !finques.has(normSembra(f.finca))) finques.set(normSembra(f.finca), f.finca); });
+    (rParc.data || []).forEach(f => { if (f.finca && !finques.has(normSembra(f.finca))) finques.set(normSembra(f.finca), f.finca); });
+
+    const sigpacs = new Set();
+    (rSem.data || []).forEach(f => { if (f.sigpac) sigpacs.add(f.sigpac); });
+
+    sembraCatalegCache = {
+        cultius: (rCult.data || []).map(c => String(c.nom).toUpperCase()),
+        finques: [...finques.values()].sort((a, b) => a.localeCompare(b, 'ca')),
+        sigpacs: [...sigpacs].sort()
+    };
+    return sembraCatalegCache;
+}
+
+async function obrirModalSembra(id) {
+    id = id || null;
+    let cat;
+    try {
+        cat = await carregarCatalegSembra();
+    } catch (error) {
+        mostrarNotificacio('❌ Error carregant els catàlegs: ' + error.message, 'error');
+        return;
+    }
+    const r = id ? sembraCereal.find(function(x) { return x.id === id; }) : null;
+    if (id && !r) { mostrarNotificacio('❌ Registre no trobat', 'error'); return; }
+
+    const campanya = r ? r.campanya : sembraCampanyaActiva;
+    const cultius = cat.cultius.slice();
+    if (r && !cultius.includes(r.cultiu)) cultius.push(r.cultiu);
+    const finques = cat.finques.slice();
+    if (r && !finques.some(f => normSembra(f) === normSembra(r.finca))) finques.push(r.finca);
+
+    const estil = 'width:100%;padding:8px;border:1px solid #ddd;border-radius:4px;';
+    const anterior = document.getElementById('modal-sembra-cereal');
+    if (anterior) anterior.remove();
+
+    const modal = document.createElement('div');
+    modal.id = 'modal-sembra-cereal';
+    modal.className = 'modal';
+    modal.style.display = 'block';
+    modal.innerHTML = `
+        <div class="modal-content" style="max-width:600px;max-height:85vh;overflow-y:auto;margin-top:20px;margin-bottom:20px;">
+            <span class="close" onclick="tancarModal('modal-sembra-cereal')">&times;</span>
+            <h2>🌱 ${id ? 'Editar' : 'Nova'} sembra · campanya ${campanya}</h2>
+            <form id="form-sembra-cereal" onsubmit="guardarSembra(event, ${id ? "'" + id + "'" : 'null'}, ${campanya})">
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:15px;">
+                    <div class="form-group">
+                        <label>Cultiu *</label>
+                        <select id="sembra-cultiu" required style="${estil}">
+                            <option value="">Seleccionar...</option>
+                            ${cultius.map(c => `<option value="${escSembra(c)}" ${r && r.cultiu === c ? 'selected' : ''}>${escSembra(c)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Finca *</label>
+                        <select id="sembra-finca" required style="${estil}">
+                            <option value="">Seleccionar...</option>
+                            ${finques.map(f => `<option value="${escSembra(f)}" ${r && normSembra(r.finca) === normSembra(f) ? 'selected' : ''}>${escSembra(f)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>SIGPAC *</label>
+                        <input type="text" id="sembra-sigpac" required list="sembra-llista-sigpac" value="${escSembra(r ? r.sigpac : '')}" placeholder="25900:0:0:24:102:1" style="${estil}">
+                        <datalist id="sembra-llista-sigpac">${cat.sigpacs.map(s => `<option value="${escSembra(s)}">`).join('')}</datalist>
+                    </div>
+                    <div class="form-group">
+                        <label>Superfície (ha) *</label>
+                        <input type="number" id="sembra-ha" required min="0.01" step="0.01" value="${r ? r.superficie_ha : ''}" style="${estil}">
+                    </div>
+                    <div class="form-group">
+                        <label>Regadiu</label>
+                        <select id="sembra-regadiu" style="${estil}">
+                            <option value="false" ${r && !r.regadiu ? 'selected' : ''}>No</option>
+                            <option value="true" ${r && r.regadiu ? 'selected' : ''}>Sí</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Varietat</label>
+                        <input type="text" id="sembra-varietat" value="${escSembra(r ? r.varietat : '')}" style="${estil}">
+                    </div>
+                    <div class="form-group">
+                        <label>Data de sembra</label>
+                        <input type="date" id="sembra-data" value="${r && r.data_sembra ? String(r.data_sembra).slice(0, 10) : ''}" style="${estil}">
+                    </div>
+                    <div class="form-group">
+                        <label>Dosi (kg/ha)</label>
+                        <input type="number" id="sembra-dosi" min="0" step="0.1" value="${r && r.dosi_kg_ha ? r.dosi_kg_ha : ''}" style="${estil}">
+                    </div>
+                    <div class="form-group" style="grid-column:1/-1;">
+                        <label>Observacions</label>
+                        <textarea id="sembra-observacions" rows="2" style="${estil}">${escSembra(r ? r.observacions : '')}</textarea>
+                    </div>
+                </div>
+                ${r ? `<p style="font-size:12px;color:#888;">Origen: <strong>${escSembra(r.origen)}</strong>${r.origen === 'DUN' ? ' (fila importada de la DUN; si la edites, queda com a DUN)' : ''}</p>` : ''}
+                <div style="margin-top:20px;display:flex;gap:10px;">
+                    <button type="submit" class="btn btn-success">💾 Guardar</button>
+                    <button type="button" class="btn btn-secondary" onclick="tancarModal('modal-sembra-cereal')">Cancel·lar</button>
+                </div>
+            </form>
+        </div>`;
+    document.body.appendChild(modal);
+}
+
+async function guardarSembra(event, id, campanya) {
+    event.preventDefault();
+    try {
+        const dades = {
+            cultiu: document.getElementById('sembra-cultiu').value,
+            finca: document.getElementById('sembra-finca').value,
+            sigpac: document.getElementById('sembra-sigpac').value.trim(),
+            superficie_ha: parseFloat(document.getElementById('sembra-ha').value),
+            regadiu: document.getElementById('sembra-regadiu').value === 'true',
+            varietat: document.getElementById('sembra-varietat').value.trim() || null,
+            data_sembra: document.getElementById('sembra-data').value || null,
+            dosi_kg_ha: parseFloat(document.getElementById('sembra-dosi').value) || null,
+            observacions: document.getElementById('sembra-observacions').value.trim() || null
+        };
+        if (!dades.cultiu || !dades.finca || !dades.sigpac || !(dades.superficie_ha > 0)) {
+            mostrarNotificacio('Cultiu, finca, SIGPAC i superfície són obligatoris', 'warning');
+            return;
+        }
+
+        if (id) {
+            const { error } = await supabaseClient.from('cereal_sembrat').update(dades).eq('id', id);
+            if (error) throw error;
+            mostrarNotificacio('✅ Sembra actualitzada', 'success');
+        } else {
+            dades.campanya = campanya;
+            dades.origen = 'SEMBRA';
+            dades.creat_per = currentUser ? currentUser.id : null;
+            const { error } = await supabaseClient.from('cereal_sembrat').insert([dades]);
+            if (error) throw error;
+            mostrarNotificacio('✅ Sembra afegida', 'success');
+        }
+        tancarModal('modal-sembra-cereal');
+        await mostrarSembraCereal(campanya);
+    } catch (error) {
+        console.error('Error guardant sembra:', error);
+        mostrarNotificacio('❌ Error: ' + error.message, 'error');
+    }
+}
+
+// Anul·lació lògica (registre legal i base del kg/ha): no s'esborra mai
+async function anularSembra(id) {
+    const r = sembraCereal.find(function(x) { return x.id === id; });
+    if (!r) return;
+    if (!confirm('Anul·lar aquesta sembra?\n\n' + r.cultiu + ' · ' + r.finca + ' · ' + r.sigpac + ' · ' + fmtHaSembra(r.superficie_ha) + ' ha\n\nDeixarà de comptar al rendiment (kg/ha).')) return;
+    try {
+        const { error } = await supabaseClient.from('cereal_sembrat').update({
+            eliminat: true,
+            eliminat_per: currentUser ? currentUser.id : null,
+            eliminat_at: new Date().toISOString()
+        }).eq('id', id);
+        if (error) throw error;
+        mostrarNotificacio('✅ Sembra anul·lada', 'success');
+        await mostrarSembraCereal(sembraCampanyaActiva);
+    } catch (error) {
+        mostrarNotificacio('❌ Error: ' + error.message, 'error');
+    }
+}
+
+// Copia les files actives de la campanya anterior a l'actual (mateix cultiu: cal revisar la rotació).
+// Sense data ni dosi. Origen SEMBRA. No s'executa si la campanya ja té files, per no duplicar.
+async function copiarSembraCampanyaAnterior() {
+    const destí = sembraCampanyaActiva;
+    const origen = destí - 1;
+    try {
+        const { count, error: errCount } = await supabaseClient
+            .from('cereal_sembrat').select('id', { count: 'exact', head: true })
+            .eq('campanya', destí).eq('eliminat', false);
+        if (errCount) throw errCount;
+        if (count > 0) {
+            mostrarNotificacio('La campanya ' + destí + ' ja té ' + count + ' files: no es copia per no duplicar. Anul·la-les primer si vols reiniciar.', 'warning');
+            return;
+        }
+
+        const { data, error } = await supabaseClient
+            .from('cereal_sembrat').select('*')
+            .eq('campanya', origen).eq('eliminat', false);
+        if (error) throw error;
+        if (!data || data.length === 0) {
+            mostrarNotificacio('La campanya ' + origen + ' no té sembra per copiar', 'info');
+            return;
+        }
+
+        const ha = data.reduce(function(t, r) { return t + (Number(r.superficie_ha) || 0); }, 0);
+        if (!confirm('Copiar ' + data.length + ' files (' + fmtHaSembra(ha) + ' ha) de la campanya ' + origen + ' a la ' + destí + '?\n\n' +
+                     'Es copien amb el MATEIX cultiu: després cal editar-los segons la rotació. No es copia la data ni la dosi.')) return;
+
+        const noves = data.map(function(r) {
+            return {
+                campanya: destí, sigpac: r.sigpac, finca: r.finca, superficie_ha: r.superficie_ha,
+                regadiu: r.regadiu, cultiu: r.cultiu, varietat: r.varietat,
+                origen: 'SEMBRA',
+                observacions: 'Copiat de la campanya ' + origen + ' — revisar cultiu',
+                creat_per: currentUser ? currentUser.id : null
+            };
+        });
+        const { error: errIns } = await supabaseClient.from('cereal_sembrat').insert(noves);
+        if (errIns) throw errIns;
+
+        mostrarNotificacio('✅ ' + noves.length + ' files copiades. Revisa el cultiu de cada una.', 'success');
+        await mostrarSembraCereal(destí);
+    } catch (error) {
+        console.error('Error copiant sembra:', error);
+        mostrarNotificacio('❌ Error: ' + error.message, 'error');
+    }
+}
+
+console.log('✅ Sembra de cereal carregada');
