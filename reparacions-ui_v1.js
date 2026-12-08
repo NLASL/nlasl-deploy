@@ -137,23 +137,24 @@ async function carregarVistaReparacions() {
     html += '</div>';
 
     html += '<div style="background:#f5f5f5;padding:15px;border-radius:8px;margin-bottom:20px;">';
-    html += '<div style="display:grid;grid-template-columns:1fr 2fr auto;gap:15px;align-items:end;">';
+    html += '<div style="display:grid;grid-template-columns:1fr 2fr auto;gap:15px;align-items:end;">';  // panell de filtres
     html += '<div><label>Any</label><select id="rep-filtre-any" onchange="carregarTaulaReparacions()" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:4px;">';
     for (let a = anyActual; a >= 2024; a--) {
         html += '<option value="' + a + '"' + (a === anyActual ? ' selected' : '') + '>' + a + '</option>';
     }
     html += '<option value="">Tots</option></select></div>';
     html += '<div><label>Proveïdor / Nº factura</label><input type="text" id="rep-filtre-text" oninput="repPintarTaula()" placeholder="Cerca..." style="width:100%;padding:8px;border:1px solid #ddd;border-radius:4px;box-sizing:border-box;"></div>';
-    html += '<div><button class="btn btn-secondary" onclick="repNetejarFiltres()">🗑️ Netejar</button></div>';
+    html += '<div style="display:flex;gap:8px;"><button class="btn btn-secondary" onclick="repNetejarFiltres()">🗑️ Netejar</button>' +
+            '<button class="btn btn-primary" onclick="repImprimirLlistat()">🖨️ Imprimir PDF</button></div>';
     html += '</div>';
     html += '<p style="margin:8px 0 0;font-size:12px;color:#777;">El llistat filtra per <strong>data de factura</strong>; el cost per element, per <strong>data del treball</strong> (la de factura si no n\'hi ha). Tot sense IVA.</p>';
     html += '</div>';
 
-    html += '<div id="rep-resum" style="margin-bottom:20px;"></div>';
+    html += '<div id="rep-llistat-imprimible"><div id="rep-llistat-capcalera"></div><div id="rep-resum" style="margin-bottom:20px;"></div>';
     html += '<div class="table-container"><table class="data-table">';
-    html += '<thead><tr><th>Data</th><th>Nº Factura</th><th>Proveïdor</th><th>Base (sense IVA)</th><th>Suma línies</th><th>Quadratura</th><th>Accions</th></tr></thead>';
+    html += '<thead><tr><th>Data</th><th>Nº Factura</th><th>Proveïdor</th><th>Base (sense IVA)</th><th>Suma línies</th><th>Quadratura</th><th class="no-print">Accions</th></tr></thead>';
     html += '<tbody id="tbody-reparacions"><tr><td colspan="7">Carregant...</td></tr></tbody>';
-    html += '</table></div>';
+    html += '</table></div></div>';  // fi de #rep-llistat-imprimible
     html += '<div id="rep-consulta" style="margin-top:30px;"></div>';
     html += '<div id="rep-cost-elements" style="margin-top:30px;"></div>';
     html += '</div>';
@@ -198,10 +199,20 @@ async function carregarTaulaReparacions() {
     }
 }
 
+let repLlistatFiltrat = [];   // factures del llistat un cop aplicat el filtre (per imprimir)
+
 function repPintarTaula() {
     const tbody = document.getElementById('tbody-reparacions');
     if (!tbody) return;
     const text = (document.getElementById('rep-filtre-text')?.value || '').trim().toLowerCase();
+    const textOriginal = (document.getElementById('rep-filtre-text')?.value || '').trim();
+    const anyFiltre = document.getElementById('rep-filtre-any')?.value || '';
+    const capLlistat = document.getElementById('rep-llistat-capcalera');
+    if (capLlistat && typeof printCapcalera === 'function') {
+        capLlistat.innerHTML = printCapcalera('🔧 Reparacions i manteniment — factures',
+            [['Any (data de factura)', anyFiltre], ['Proveïdor / nº factura', textOriginal]],
+            'Base de cada factura sense IVA. Llistat per data de factura.');
+    }
 
     let regs = repFactures;
     if (text) {
@@ -210,6 +221,7 @@ function repPintarTaula() {
         });
     }
 
+    repLlistatFiltrat = regs;
     const resum = document.getElementById('rep-resum');
     if (regs.length === 0) {
         tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No hi ha factures</td></tr>';
@@ -253,8 +265,26 @@ function repPintarTaula() {
             '<td><strong>' + repFmt(f.import_net) + ' €</strong></td>' +
             '<td>' + repFmt(suma) + ' €</td>' +
             '<td>' + badge + '</td>' +
-            '<td>' + accions + '</td></tr>';
-    }).join('');
+            '<td class="no-print">' + accions + '</td></tr>';
+    }).join('') +
+        '<tr style="border-top:3px solid #333;background:#f1f8e9;font-weight:bold;"><td colspan="3">TOTAL (' + regs.length + ' factura' + (regs.length === 1 ? '' : 's') + ')</td>' +
+        '<td>' + repFmt(totalBase) + ' €</td><td colspan="2"></td><td class="no-print"></td></tr>';
+}
+
+function repImprimirLlistat() {
+    if (!repLlistatFiltrat || repLlistatFiltrat.length === 0) {
+        mostrarNotificacio('No hi ha factures per imprimir', 'warning');
+        return;
+    }
+    if (typeof imprimirBloc !== 'function') {
+        mostrarNotificacio('Falta carregar informes-print_v1.js a l\'index.html', 'error');
+        return;
+    }
+    const text = (document.getElementById('rep-filtre-text')?.value || '').trim();
+    const any = document.getElementById('rep-filtre-any')?.value || '';
+    const base = [text, any].filter(Boolean).join('_') || 'totes';
+    const nom = 'Factures_reparacions_' + base.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '');
+    imprimirBloc('rep-llistat-imprimible', nom);
 }
 
 async function eliminarReparacio(id) {
@@ -1162,7 +1192,7 @@ function repPintarConsulta() {
             '<table class="data-table" style="width:100%;"><tbody>' +
             parelles.map(function(p) {
                 return '<tr><td>' + repEsc(p[0]) + (p[2] ? ' <span style="color:#888;font-size:11px;">(' + p[2] + ')</span>' : '') + '</td>' +
-                    '<td style="text-align:right;">' + repFmt(p[1]) + ' €</td><td style="text-align:right;color:#777;">' + pct(p[1]) + '</td></tr>'; }).join('') +
+                    '<td style="text-align:right;white-space:nowrap;">' + repFmt(p[1]) + ' €</td><td style="text-align:right;color:#777;white-space:nowrap;">' + pct(p[1]) + '</td></tr>'; }).join('') +
             '<tr style="background:#f1f8e9;font-weight:bold;"><td>Total</td><td style="text-align:right;">' + repFmt(ag.total) + ' €</td><td></td></tr>' +
             '</tbody></table></div>';
     };
@@ -1198,7 +1228,7 @@ function repPintarConsulta() {
     // Detall: una capçalera per treball i, sota, les seves línies
     const elementUnic = ids.length === 1;
     html += '<h4 style="margin:0 0 6px 0;">Detall</h4>' +
-        '<table class="data-table" style="width:100%;"><thead><tr><th style="width:110px;">Tipus</th><th style="width:100px;">Ref.</th><th>Descripció</th><th style="text-align:right;width:70px;">Qtat</th><th style="text-align:right;width:110px;">Net (€)</th></tr></thead><tbody>';
+        '<table class="data-table" style="width:100%;"><thead><tr><th style="width:110px;">Tipus</th><th style="width:100px;">Ref.</th><th>Descripció</th><th style="text-align:right;width:70px;">Qtat</th><th style="text-align:right;width:110px;">Net (€)</th></tr></thead>';
     treballs.forEach(function(t) {
         const trets = [repData(t.data)];
         if (!elementUnic) trets.push(repEsc(t.elementNom));
@@ -1206,7 +1236,7 @@ function repPintarConsulta() {
         if (t.document) trets.push('Doc. ' + repEsc(t.document));
         if (t.comptador) trets.push(repEsc(t.comptador));
         trets.push(REP_NATURALESES[t.naturalesa] || t.naturalesa);
-        html += '<tr style="background:#eef3e6;font-weight:600;"><td colspan="4">' + trets.join(' · ') +
+        html += '<tbody style="break-inside:avoid;page-break-inside:avoid;"><tr style="background:#eef3e6;font-weight:600;"><td colspan="4">' + trets.join(' · ') +
             (t.descripcio ? '<br><span style="font-weight:400;">' + repEsc(t.descripcio) + '</span>' : '') + '</td>' +
             '<td style="text-align:right;">' + repFmt(t.total) + '</td></tr>';
         t.liniesFiltrades.forEach(function(l) {
@@ -1215,9 +1245,10 @@ function repPintarConsulta() {
                 '<td style="text-align:right;">' + (l.quantitat !== null && l.quantitat !== undefined ? Number(l.quantitat).toLocaleString('ca-ES', { maximumFractionDigits: 3 }) : '') + '</td>' +
                 '<td style="text-align:right;">' + repFmt(l.net) + '</td></tr>';
         });
+        html += '</tbody>';
     });
-    html += '<tr style="border-top:3px solid #333;background:#f1f8e9;font-weight:bold;"><td colspan="4">TOTAL DEL FILTRE</td><td style="text-align:right;">' + repFmt(ag.total) + ' €</td></tr>';
-    html += '</tbody></table>';
+    html += '<tbody><tr style="border-top:3px solid #333;background:#f1f8e9;font-weight:bold;"><td colspan="4">TOTAL DEL FILTRE</td><td style="text-align:right;">' + repFmt(ag.total) + ' €</td></tr></tbody>';
+    html += '</table>';
 
     res.innerHTML = html;
 }

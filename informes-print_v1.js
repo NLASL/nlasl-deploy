@@ -11,17 +11,23 @@
 // ============================================================
 
 (function injectarEstilsImpressioComu() {
-    if (document.getElementById('estils-print-comu')) return;
+    const antic = document.getElementById('estils-print-comu');
+    if (antic) antic.remove();
     const style = document.createElement('style');
     style.id = 'estils-print-comu';
     style.textContent = `
         .print-header { display: none; }
         @media print {
             @page { size: A4 landscape; margin: 12mm; }
-            body.imprimint-bloc * { visibility: hidden !important; }
-            body.imprimint-bloc .print-actiu,
-            body.imprimint-bloc .print-actiu * { visibility: visible !important; }
-            body.imprimint-bloc .print-actiu { position: absolute; left: 0; top: 0; width: 100%; }
+            html, body.imprimint-bloc { height: auto !important; min-height: 0 !important; overflow: visible !important; margin: 0 !important; padding: 0 !important; }
+            /* El que no és del bloc es treu del flux (no només s'amaga): així no queden pàgines en blanc */
+            body.imprimint-bloc .print-amaga { display: none !important; }
+            body.imprimint-bloc .print-cami {
+                display: block !important; position: static !important; float: none !important;
+                height: auto !important; min-height: 0 !important; max-height: none !important;
+                overflow: visible !important; margin: 0 !important; padding: 0 !important;
+                border: 0 !important; box-shadow: none !important; width: auto !important; transform: none !important;
+            }
             body.imprimint-bloc .print-actiu .print-header { display: block !important; }
             body.imprimint-bloc .print-actiu .no-print { display: none !important; }
             body.imprimint-bloc .print-actiu table { width: 100%; font-size: 11px; }
@@ -55,13 +61,31 @@ function printCapcalera(titol, filtres, nota) {
 
 function netejarImpressioBloc() {
     document.body.classList.remove('imprimint-bloc');
-    document.querySelectorAll('.print-actiu').forEach(function(el) { el.classList.remove('print-actiu'); });
+    document.querySelectorAll('.print-actiu, .print-cami, .print-amaga').forEach(function(el) {
+        el.classList.remove('print-actiu', 'print-cami', 'print-amaga');
+    });
     if (window._printTitolOriginal) {
         document.title = window._printTitolOriginal;
         window._printTitolOriginal = null;
     }
 }
 window.addEventListener('afterprint', netejarImpressioBloc);
+
+// Marca el camí del bloc fins al body: els germans de cada nivell s'amaguen (display:none)
+// i els ascendents es "planxen" (sense alçada, marges ni overflow).
+function prepararCamiImpressio(bloc) {
+    bloc.classList.add('print-actiu');
+    let node = bloc;
+    while (node && node !== document.body) {
+        const pare = node.parentElement;
+        if (!pare) break;
+        Array.prototype.forEach.call(pare.children, function(fill) {
+            if (fill !== node) fill.classList.add('print-amaga');
+        });
+        if (pare !== document.body) pare.classList.add('print-cami');
+        node = pare;
+    }
+}
 
 // Imprimeix només el bloc indicat. nomFitxer: nom que proposarà el navegador per al PDF.
 function imprimirBloc(idBloc, nomFitxer) {
@@ -74,7 +98,7 @@ function imprimirBloc(idBloc, nomFitxer) {
     window._printTitolOriginal = document.title;
     if (nomFitxer) document.title = nomFitxer;
     document.body.classList.add('imprimint-bloc');
-    bloc.classList.add('print-actiu');
+    prepararCamiImpressio(bloc);
     window.print();
     setTimeout(netejarImpressioBloc, 1500); // per navegadors que no llancen afterprint
     return true;
