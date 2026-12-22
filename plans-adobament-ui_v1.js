@@ -1,5 +1,5 @@
 // ============================================================
-// PLANS ADOBAMENT - UI v1
+// PLANS ADOBAMENT - UI v2
 // Vista principal, modal nou pla, detall amb línies en edició
 // (patró "staging" com a Compres: edició en memòria + X per
 // descartar files + un únic botó Guardar que persisteix tot)
@@ -32,7 +32,7 @@ function mostrarLlistaPlansAdobament() {
     const container = document.getElementById('view-container');
 
     let html = '<h2>🌱 Plans d\'Adobament</h2>';
-    html += '<p style="color:#666; font-size:13px; margin-bottom:20px;">RD 1051/2022 — Pla d\'adobament en regadiu. Un pla per campanya, corregible per circumstàncies sobrevingudes (sequera, calamarsada, pluja excessiva...).</p>';
+    html += '<p style="color:#666; font-size:13px; margin-bottom:20px;">RD 1051/2022 — Pla d\'adobament (regadiu i secà a partir de 10 Ha). Un pla per campanya, corregible per circumstàncies sobrevingudes (sequera, calamarsada, pluja excessiva...).</p>';
 
     if (hasPermission('insert')) {
         html += '<button class="btn-primary" onclick="obrirModalNouPlaAdobament()" style="margin-bottom:20px;">➕ Nou Pla</button>';
@@ -168,11 +168,15 @@ function mostrarDetallPlaAdobament() {
 
     // Capçalera resum
     html += '<div style="display:flex; gap:15px; margin-bottom:20px; flex-wrap:wrap;">';
-    html += statCardAdobament('📏', resum.superficieTotal.toFixed(2) + ' Ha', 'Superfície regadiu');
+    html += statCardAdobament('📏', resum.superficieTotal.toFixed(2) + ' Ha', 'Superfície (regadiu ' + resum.superficieRegadiu.toFixed(2) + ' / secà ' + resum.superficieSeca.toFixed(2) + ')');
+    html += statCardAdobament('🌾', (resum.produccioTotalKg / 1000).toFixed(1) + ' t', 'Producció esperada');
     html += statCardAdobament('🌿', resum.numLinies, 'Parcel·les al pla');
     html += statCardAdobament('N', resum.nTotalKg.toFixed(0) + ' kg', 'Nitrogen total');
     html += statCardAdobament('P₂O₅', resum.pTotalKg.toFixed(0) + ' kg', 'Fòsfor total');
     html += statCardAdobament('K₂O', resum.kTotalKg.toFixed(0) + ' kg', 'Potassi total');
+    if (resum.liniesSenseRendiment > 0) {
+        html += statCardAdobament('⚠️', resum.liniesSenseRendiment, 'Sense rendiment esperat', '#e65100');
+    }
     if (resum.liniesSenseSol > 0) {
         html += statCardAdobament('⚠️', resum.liniesSenseSol, 'Sense dades de sòl', '#e65100');
     }
@@ -197,9 +201,10 @@ function mostrarDetallPlaAdobament() {
 
     // Accions
     html += '<div style="margin-bottom:15px; display:flex; align-items:center; gap:10px;">';
-    html += '<button class="btn-secondary" onclick="afegirCandidatsLiniesPlaAccio(\'' + pla.id + '\', ' + pla.campanya + ')">⚙️ Afegir línies (parcel·les regadiu)</button>';
+    html += '<button class="btn-secondary" onclick="afegirCandidatsLiniesPlaAccio(\'' + pla.id + '\', ' + pla.campanya + ')">⚙️ Afegir línies (regadiu + secà)</button>';
     html += '<button class="btn-secondary" onclick="obrirSelectorAfegirParcellaManual()">➕ Afegir parcel·la manualment</button>';
     html += '<button class="btn-secondary" onclick="exportarResumPlaAdobamentCSV()">📥 Exportar CSV</button>';
+    html += '<button class="btn-secondary" onclick="exportarPrevisioCultiusCSV()">📊 Previsió cultius (gestoria)</button>';
     html += '<button class="btn-secondary" onclick="imprimirPlaAdobament()">🖨️ Imprimir / PDF per signar</button>';
     html += '<div style="flex:1;"></div>';
     html += '<button class="btn-primary" onclick="guardarLiniesPlaAccio()"' + (pendent ? '' : ' disabled') + '>💾 Guardar canvis' + (pendent ? ' <span style="color:#ffeb3b;">●</span>' : '') + '</button>';
@@ -210,14 +215,14 @@ function mostrarDetallPlaAdobament() {
     }
 
     if (linies.length === 0) {
-        html += '<p style="color:#999;">Aquest pla encara no té línies. Prem "Afegir línies" per proposar-les a partir de les parcel·les de regadiu de la campanya ' + pla.campanya + '.</p>';
+        html += '<p style="color:#999;">Aquest pla encara no té línies. Prem "Afegir línies" per proposar-les a partir de les parcel·les de la campanya ' + pla.campanya + '.</p>';
         container.innerHTML = html;
         return;
     }
 
     // Taula de línies (edició en memòria)
-    html += '<div style="overflow-x:auto;"><table class="taula-dades" style="min-width:1450px;"><thead><tr>';
-    html += '<th>Parcel·la</th><th>Cultiu/Var.</th><th>Ha</th>';
+    html += '<div style="overflow-x:auto;"><table class="taula-dades" style="min-width:1750px;"><thead><tr>';
+    html += '<th>Parcel·la</th><th>Cultiu/Var.</th><th>Règim</th><th>Ha</th><th>Rend. esperat (kg/ha)</th><th>Producció (kg)</th>';
     html += '<th>Cultiu precedent</th>';
     html += '<th>pH</th><th>N sòl</th><th>P sòl</th><th>K sòl</th><th>M.O. %</th>';
     html += '<th>N nec. (kg/ha)</th><th>P nec. (kg/ha)</th><th>K nec. (kg/ha)</th>';
@@ -230,7 +235,11 @@ function mostrarDetallPlaAdobament() {
         html += '<tr' + (esNova ? ' style="background:#f0f7ff;"' : '') + '>';
         html += '<td>' + (p.nom || '-') + (esNova ? ' <span style="font-size:10px; color:#1565c0;">(nova)</span>' : '') + (p.finca ? '<br><small style="color:#999;">' + p.finca + '</small>' : '') + '</td>';
         html += '<td>' + (p.cultiu || '-') + '<br><small>' + (p.varietat || '') + '</small></td>';
+        html += '<td>' + (p.regadiu ? 'Regadiu' : 'Secà') + '</td>';
         html += '<td>' + (p.superficie || '-') + '</td>';
+        html += campEditableNumeric(index, 'rendiment_esperat', linia.rendiment_esperat, 80);
+        const produccioActual = produccioLiniaKg(linia);
+        html += '<td id="prod-' + index + '">' + (produccioActual === null ? '-' : produccioActual.toLocaleString('ca-ES')) + '</td>';
 
         // Cultiu precedent + suggeriment (el suggeriment només emplena el camp en memòria)
         html += '<td>';
@@ -298,6 +307,11 @@ function actualitzarCampStaging(index, camp, valorRaw) {
         : (valorRaw || null);
 
     liniesPlaStaging[index][camp] = valor;
+    if (camp === 'rendiment_esperat') {
+        const celaProd = document.getElementById('prod-' + index);
+        const prod = produccioLiniaKg(liniesPlaStaging[index]);
+        if (celaProd) celaProd.textContent = prod === null ? '-' : prod.toLocaleString('ca-ES');
+    }
     actualitzarEstatBotoGuardar();
 }
 
@@ -399,10 +413,15 @@ async function afegirCandidatsLiniesPlaAccio(plaId, campanya) {
                 'Cal afegir un àlies a npk_alies_varietat o revisar-ne el cultiu/varietat:\n\n' + llista);
         }
 
+        if (resultat.superficieSeca > 0 && !resultat.secaObligat) {
+            mostrarNotificacio('Secà total: ' + resultat.superficieSeca.toFixed(2) + ' Ha (≤ ' + LLINDAR_SECA_HA +
+                ' Ha). No s\'ha proposat; si cal, afegeix-lo manualment.', 'info');
+        }
+
         mostrarDetallPlaAdobament();
     } catch (error) {
         mostrarNotificacio('Error cercant parcel·les: ' + error.message, 'error');
-        if (boto) { boto.disabled = false; boto.textContent = '⚙️ Afegir línies (parcel·les regadiu)'; }
+        if (boto) { boto.disabled = false; boto.textContent = '⚙️ Afegir línies (regadiu + secà)'; }
     }
 }
 
@@ -412,20 +431,15 @@ async function afegirCandidatsLiniesPlaAccio(plaId, campanya) {
 
 async function obrirSelectorAfegirParcellaManual() {
     try {
-        const { data: parcelles, error } = await supabaseClient
-            .from('parcelles')
-            .select('*')
-            .eq('actiu', true)
-            .eq('regadiu', true)
-            .eq('campanya', plaAdobamentActual.campanya)
-            .order('finca').order('nom');
-        if (error) throw error;
+        const { conreus } = await obtenirParcellesPla(plaAdobamentActual.campanya);
+        const parcelles = conreus.slice().sort((a, b) =>
+            (a.finca || '').localeCompare(b.finca || '') || (a.nom || '').localeCompare(b.nom || ''));
 
         const jaAlPla = new Set(liniesPlaStaging.map(l => l.parcella_id));
         const disponibles = parcelles.filter(p => !jaAlPla.has(p.id));
 
         if (disponibles.length === 0) {
-            mostrarNotificacio('Totes les parcel·les de regadiu ja són al pla', 'info');
+            mostrarNotificacio('Totes les parcel·les ja són al pla', 'info');
             return;
         }
 
@@ -434,7 +448,7 @@ async function obrirSelectorAfegirParcellaManual() {
         html += '<h3>➕ Afegir parcel·la manualment</h3>';
         html += '<div class="form-group"><label>Parcel·la</label><select id="select-parcella-manual">';
         disponibles.forEach(p => {
-            html += '<option value="' + p.id + '">' + p.nom + ' — ' + p.cultiu + (p.varietat ? '/' + p.varietat : '') + ' (' + p.superficie + ' Ha)</option>';
+            html += '<option value="' + p.id + '">' + p.nom + ' — ' + p.cultiu + (p.varietat ? '/' + p.varietat : '') + ' (' + p.superficie + ' Ha, ' + (p.regadiu ? 'regadiu' : 'secà') + ')</option>';
         });
         html += '</select></div>';
         html += '<div class="modal-actions">';
@@ -523,27 +537,57 @@ function exportarResumPlaAdobamentCSV() {
     const pla = plaAdobamentActual;
     const linies = liniesPlaStaging;
 
-    let csv = 'Parcel·la;Finca;Cultiu;Varietat;Superfície (Ha);Cultiu precedent;pH;N sòl;P sòl;K sòl;M.O.%;N necessari (kg/ha);P necessari (kg/ha);K necessari (kg/ha)\n';
+    let csv = 'Parcel·la;Finca;Cultiu;Varietat;Règim;Superfície (Ha);Rendiment esperat (kg/ha);Producció esperada (kg);Cultiu precedent;pH;N sòl;P sòl;K sòl;M.O.%;N necessari (kg/ha);P necessari (kg/ha);K necessari (kg/ha)\n';
 
     linies.forEach(l => {
         const p = l.parcelles || {};
         csv += [
-            p.nom || '', p.finca || '', p.cultiu || '', p.varietat || '', p.superficie || '',
-            l.cultiu_precedent || '', l.ph || '', l.n_sol || '', l.p_sol || '', l.k_sol || '',
-            l.materia_organica || '', l.n_necessari || '', l.p_necessari || '', l.k_necessari || ''
+            p.nom || '', p.finca || '', p.cultiu || '', p.varietat || '', p.regadiu ? 'Regadiu' : 'Secà',
+            p.superficie ?? '', l.rendiment_esperat ?? '', produccioLiniaKg(l) ?? '',
+            l.cultiu_precedent || '', l.ph ?? '', l.n_sol ?? '', l.p_sol ?? '', l.k_sol ?? '',
+            l.materia_organica ?? '', l.n_necessari ?? '', l.p_necessari ?? '', l.k_necessari ?? ''
         ].join(';') + '\n';
     });
 
+    descarregarCSVAdobament(csv, 'pla_adobament_' + pla.campanya + '.csv');
+}
+
+/**
+ * Previsió de cultius i produccions esperades per a la gestoria:
+ * una fila per cultiu (superfície regadiu/secà, rendiment mitjà ponderat, producció).
+ */
+function exportarPrevisioCultiusCSV() {
+    const pla = plaAdobamentActual;
+    const resum = calcularResumPla(liniesPlaStaging);
+
+    let csv = 'Cultiu;Superfície regadiu (Ha);Superfície secà (Ha);Superfície total (Ha);Rendiment mitjà (kg/ha);Producció esperada (kg)\n';
+    resum.perCultiu.forEach(c => {
+        const rendimentMig = c.superficieAmbRendiment > 0 ? Math.round(c.produccioKg / c.superficieAmbRendiment) : '';
+        csv += [
+            c.cultiu, c.superficieRegadiu.toFixed(2), c.superficieSeca.toFixed(2), c.superficie.toFixed(2),
+            rendimentMig, Math.round(c.produccioKg)
+        ].join(';') + '\n';
+    });
+    csv += ['TOTAL', resum.superficieRegadiu.toFixed(2), resum.superficieSeca.toFixed(2),
+        resum.superficieTotal.toFixed(2), '', Math.round(resum.produccioTotalKg)].join(';') + '\n';
+
+    if (resum.liniesSenseRendiment > 0) {
+        mostrarNotificacio(resum.liniesSenseRendiment + ' línies no tenen rendiment esperat: la producció és parcial.', 'warning');
+    }
+    descarregarCSVAdobament(csv, 'previsio_cultius_' + pla.campanya + '.csv');
+}
+
+function descarregarCSVAdobament(csv, nomFitxer) {
     const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'pla_adobament_' + pla.campanya + '.csv';
+    a.download = nomFitxer;
     a.click();
     URL.revokeObjectURL(url);
 }
 
-console.log('✅ Plans adobament UI v1 carregat (patró staging)');
+console.log('✅ Plans adobament UI v2 carregat (patró staging)');
 
 // ============================================================
 // IMPRESSIÓ / PDF (mateix patró que collita-ui_v1.js: CSS @media
@@ -580,7 +624,7 @@ function imprimirPlaAdobament() {
 
     html += '<table border="1" cellspacing="0" cellpadding="3" style="width:100%; border-collapse:collapse; font-size:9px;">';
     html += '<thead><tr style="background:#2e5a2e; color:#fff;">';
-    ['Parcel·la', 'Finca', 'Cultiu/Var.', 'Ha', 'Precedent', 'pH', 'N sòl', 'P sòl', 'K sòl', 'M.O.%',
+    ['Parcel·la', 'Finca', 'Cultiu/Var.', 'Règim', 'Ha', 'Rend. kg/ha', 'Prod. kg', 'Precedent', 'pH', 'N sòl', 'P sòl', 'K sòl', 'M.O.%',
      'N nec.', 'P nec.', 'K nec.', 'Tipus adob', 'Mesures emissions'].forEach(t => {
         html += '<th>' + t + '</th>';
     });
@@ -592,13 +636,24 @@ function imprimirPlaAdobament() {
         html += '<tr>';
         [
             p.nom || '', p.finca || '', (p.cultiu || '') + (p.varietat ? '/' + p.varietat : ''),
-            p.superficie ?? '', l.cultiu_precedent || '',
+            p.regadiu ? 'Regadiu' : 'Secà', p.superficie ?? '', l.rendiment_esperat ?? '', produccioLiniaKg(l) ?? '', l.cultiu_precedent || '',
             l.ph ?? '', l.n_sol ?? '', l.p_sol ?? '', l.k_sol ?? '', l.materia_organica ?? '',
             l.n_necessari ?? '', l.p_necessari ?? '', l.k_necessari ?? '',
             tipusAdob, l.mesures_emissions || ''
         ].forEach(v => { html += '<td>' + v + '</td>'; });
         html += '</tr>';
     });
+    html += '</tbody></table>';
+
+    html += '<h4 style="margin:14px 0 4px;">Previsió per cultiu</h4>';
+    html += '<table border="1" cellspacing="0" cellpadding="3" style="width:60%; border-collapse:collapse; font-size:10px;">';
+    html += '<thead><tr style="background:#2e5a2e; color:#fff;"><th>Cultiu</th><th>Ha regadiu</th><th>Ha secà</th><th>Ha total</th><th>Producció (kg)</th></tr></thead><tbody>';
+    resum.perCultiu.forEach(c => {
+        html += '<tr><td>' + c.cultiu + '</td><td>' + c.superficieRegadiu.toFixed(2) + '</td><td>' + c.superficieSeca.toFixed(2) +
+            '</td><td>' + c.superficie.toFixed(2) + '</td><td>' + Math.round(c.produccioKg).toLocaleString('ca-ES') + '</td></tr>';
+    });
+    html += '<tr style="font-weight:bold;"><td>Total</td><td>' + resum.superficieRegadiu.toFixed(2) + '</td><td>' + resum.superficieSeca.toFixed(2) +
+        '</td><td>' + resum.superficieTotal.toFixed(2) + '</td><td>' + Math.round(resum.produccioTotalKg).toLocaleString('ca-ES') + '</td></tr>';
     html += '</tbody></table>';
 
     html += '<table style="width:100%; margin-top:40px; font-size:11px;"><tr>';

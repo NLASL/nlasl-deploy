@@ -1,14 +1,20 @@
 // ============================================================
-// PLANS ADOBAMENT v1
+// PLANS ADOBAMENT v2 (regadiu + secà > llindar, previsió de producció)
 // Lògica CRUD + generació automàtica de línies (RD 1051/2022)
 // Sense UI — vegeu plans-adobament-ui_v1.js
 // ============================================================
 
-// Cultius que NO entren al Pla d'Adobament (secà amb rotació/guaret)
+// Cultius que NO entren al Pla d'Adobament (terreny no fertilitzable / no conreat).
+// Cereals i olivera ENTREN: depenen del règim (regadiu / secà) i del llindar de secà.
 const CULTIUS_EXCLOSOS_PLA_ADOBAMENT = [
-    'ORDI', 'TRITICALE', 'BLAT', 'BLAT TOU',
-    'GUARET', 'FORESTAL', 'FORESTALS', 'IMPRODUCTIU', 'OLIVERA'
+    'GUARET', 'FORESTAL', 'FORESTALS', 'IMPRODUCTIU'
 ];
+
+// RD 1051/2022 (mod. RD 934/2025): estan exemptes les unitats de producció de secà
+// de fins a 10 Ha. Per sobre, el secà ha de tenir pla d'adobament.
+// El titular defineix les unitats de producció (nota aclaridora MAPA 11/02/2026);
+// aquí, per defecte, se suma tot el secà de la campanya. Ajustar si cal.
+const LLINDAR_SECA_HA = 10;
 
 // ============================================================
 // UTILITATS DE NORMALITZACIÓ / MATCHING
@@ -29,29 +35,75 @@ function normalitzarText(text) {
 }
 
 /**
+ * Entre diverses files NPK candidates (mateix cultiu+varietat), tria la que correspon
+ * al règim de la parcel·la. Requereix (opcionalment) una columna `regadiu` (boolean)
+ * a npk_valors_defecte: true = només regadiu, false = només secà, null = tots dos.
+ * Si la taula no té la columna, tot es comporta com abans.
+ */
+function triarNpkPerRegim(candidats, parcella) {
+    const regim = !!parcella.regadiu;
+    const compatibles = candidats.filter(n =>
+        n.regadiu === null || n.regadiu === undefined || !!n.regadiu === regim
+    );
+    return compatibles.find(n => n.regadiu !== null && n.regadiu !== undefined)
+        || compatibles[0]
+        || null;
+}
+
+/**
  * Busca el valor NPK per defecte corresponent a una parcel·la.
- * 1r intent: match directe cultiu+varietat normalitzats contra npk_valors_defecte.
+ * 1r intent: match directe cultiu+varietat normalitzats contra npk_valors_defecte
+ *            (tenint en compte el règim regadiu/secà si la taula el distingeix).
  * 2n intent (fallback): taula d'àlies npk_alies_varietat.
  */
 function trobarNpkPerParcella(parcella, npkDefault, alies) {
     const cultiuNorm = normalitzarText(parcella.cultiu);
     const varietatNorm = normalitzarText(parcella.varietat);
 
-    let npk = npkDefault.find(n =>
+    const directes = npkDefault.filter(n =>
         normalitzarText(n.cultiu) === cultiuNorm &&
         normalitzarText(n.varietat) === varietatNorm
     );
+    const npk = triarNpkPerRegim(directes, parcella);
     if (npk) return npk;
 
-    const aliesMatch = alies.find(a =>
+    const aliesMatch = alies.filter(a =>
         normalitzarText(a.alies_cultiu) === cultiuNorm &&
         normalitzarText(a.alies_varietat) === varietatNorm
     );
-    if (aliesMatch) {
-        return npkDefault.find(n => n.id === aliesMatch.npk_id) || null;
+    for (const a of aliesMatch) {
+        const trobat = triarNpkPerRegim(npkDefault.filter(n => n.id === a.npk_id), parcella);
+        if (trobat) return trobat;
     }
 
     return null;
+}
+
+/**
+ * Carrega les parcel·les actives de la campanya (regadiu i secà) i en separa:
+ * - conreus: totes menys els cultius exclosos (guaret, forestal, improductiu)
+ * - automatiques: les que s'han de proposar al pla:
+ *     · totes les de regadiu
+ *     · les de secà NOMÉS si la superfície total de secà supera LLINDAR_SECA_HA
+ */
+async function obtenirParcellesPla(campanya) {
+    const { data, error } = await supabaseClient
+        .from('parcelles')
+        .select('*')
+        .eq('actiu', true)
+        .eq('campanya', campanya);
+    if (error) throw error;
+
+    const conreus = (data || []).filter(p =>
+        !CULTIUS_EXCLOSOS_PLA_ADOBAMENT.includes(normalitzarText(p.cultiu))
+    );
+    const superficieSeca = conreus
+        .filter(p => !p.regadiu)
+        .reduce((suma, p) => suma + (parseFloat(p.superficie) || 0), 0);
+    const secaObligat = superficieSeca > LLINDAR_SECA_HA;
+    const automatiques = conreus.filter(p => p.regadiu || secaObligat);
+
+    return { conreus, automatiques, superficieSeca, secaObligat };
 }
 
 // ============================================================
@@ -176,21 +228,12 @@ async function deleteLiniaPla(id) {
  * actives de la campanya indicada. NOMÉS CALCULA, no insereix res a la BD
  * — la UI els mostra en una taula d'edició (staging) amb opció de descartar
  * cada fila (X) abans de confirmar el guardat conjunt (guardarLiniesPla).
- * Exclou cereals/guaret/forestal/olivera encara que tinguin regadiu = true.
+ * Inclou el regadiu i el secà (cereal, olivera, etc.) només si el secà total supera
+ * LLINDAR_SECA_HA. Exclou guaret/forestal/improductiu.
  * No repeteix parcel·les que ja tenen línia creada al pla.
  */
 async function obtenirCandidatsLiniesPla(plaId, campanya) {
-    const { data: parcellesRaw, error: errParcelles } = await supabaseClient
-        .from('parcelles')
-        .select('*')
-        .eq('actiu', true)
-        .eq('regadiu', true)
-        .eq('campanya', campanya);
-    if (errParcelles) throw errParcelles;
-
-    const parcelles = (parcellesRaw || []).filter(p =>
-        !CULTIUS_EXCLOSOS_PLA_ADOBAMENT.includes(normalitzarText(p.cultiu))
-    );
+    const { automatiques: parcelles, superficieSeca, secaObligat } = await obtenirParcellesPla(campanya);
 
     const { data: npkDefault, error: errNpk } = await supabaseClient
         .from('npk_valors_defecte')
@@ -244,7 +287,7 @@ async function obtenirCandidatsLiniesPla(plaId, campanya) {
         });
     }
 
-    return { candidats, parcellesJaExistents: jaAfegides.size, senseNpk };
+    return { candidats, parcellesJaExistents: jaAfegides.size, senseNpk, superficieSeca, secaObligat };
 }
 
 /**
@@ -325,31 +368,67 @@ async function suggerirCultiuPrecedent(parcella, campanyaActual) {
 // ============================================================
 
 /**
- * Calcula els totals del pla: superfície, N/P/K necessaris (kg totals i ponderats/ha),
- * i quantes línies encara no tenen dades de sòl introduïdes.
+ * Producció esperada d'una línia en kg (superfície × rendiment esperat kg/ha).
+ * Retorna null si falta la superfície o el rendiment.
+ */
+function produccioLiniaKg(linia) {
+    const superficie = parseFloat(linia.parcelles ? linia.parcelles.superficie : NaN);
+    const rendiment = parseFloat(linia.rendiment_esperat);
+    if (isNaN(superficie) || isNaN(rendiment)) return null;
+    return Math.round(superficie * rendiment);
+}
+
+/**
+ * Calcula els totals del pla: superfície (total, regadiu, secà), N/P/K necessaris
+ * (kg totals), producció esperada, resum per cultiu i línies sense dades de sòl
+ * o sense rendiment.
  */
 function calcularResumPla(linies) {
-    let superficieTotal = 0;
+    let superficieTotal = 0, superficieRegadiu = 0, superficieSeca = 0;
     let nTotal = 0, pTotal = 0, kTotal = 0;
-    let liniesSenseSol = 0;
+    let produccioTotalKg = 0;
+    let liniesSenseSol = 0, liniesSenseRendiment = 0;
+    const perCultiu = {};
 
     linies.forEach(l => {
-        const superficie = parseFloat(l.parcelles ? l.parcelles.superficie : 0) || 0;
+        const p = l.parcelles || {};
+        const superficie = parseFloat(p.superficie) || 0;
         superficieTotal += superficie;
+        if (p.regadiu) superficieRegadiu += superficie; else superficieSeca += superficie;
+
         nTotal += (parseFloat(l.n_necessari) || 0) * superficie;
         pTotal += (parseFloat(l.p_necessari) || 0) * superficie;
         kTotal += (parseFloat(l.k_necessari) || 0) * superficie;
         if (l.ph === null || l.ph === undefined) liniesSenseSol++;
+
+        const produccio = produccioLiniaKg(l);
+        if (produccio === null) liniesSenseRendiment++; else produccioTotalKg += produccio;
+
+        const nomCultiu = l.cultiu || p.cultiu || 'Sense cultiu';
+        const clau = normalitzarText(nomCultiu);
+        if (!perCultiu[clau]) {
+            perCultiu[clau] = { cultiu: nomCultiu, superficie: 0, superficieRegadiu: 0,
+                superficieSeca: 0, superficieAmbRendiment: 0, produccioKg: 0 };
+        }
+        const c = perCultiu[clau];
+        c.superficie += superficie;
+        if (p.regadiu) c.superficieRegadiu += superficie; else c.superficieSeca += superficie;
+        if (produccio !== null) { c.produccioKg += produccio; c.superficieAmbRendiment += superficie; }
     });
 
     return {
         numLinies: linies.length,
         superficieTotal,
+        superficieRegadiu,
+        superficieSeca,
         nTotalKg: nTotal,
         pTotalKg: pTotal,
         kTotalKg: kTotal,
-        liniesSenseSol
+        produccioTotalKg,
+        liniesSenseSol,
+        liniesSenseRendiment,
+        perCultiu: Object.values(perCultiu).sort((a, b) => a.cultiu.localeCompare(b.cultiu))
     };
 }
 
-console.log('✅ Plans adobament v1 carregat');
+console.log('✅ Plans adobament v2 carregat');
