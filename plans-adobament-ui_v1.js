@@ -9,7 +9,8 @@
 let plansAdobamentCache = [];
 let plaAdobamentActual = null;
 let liniesPlaOriginals = [];   // tal com són a la BD (per detectar eliminacions)
-let liniesPlaStaging = [];     // còpia editable en memòria (encara no guardada)
+let liniesPlaStaging = [];
+let filtrePla = { cultiu: '', regim: '', precedent: '', estat: '' };   // filtres de visualització (no afecten el que es guarda)     // còpia editable en memòria (encara no guardada)
 
 // ============================================================
 // ENTRADA DE VISTA
@@ -21,6 +22,7 @@ async function carregarVistaPlansAdobament() {
     container.innerHTML = '<p>⏳ Carregant plans d\'adobament...</p>';
     try {
         plansAdobamentCache = await getPlansAdobament();
+        filtrePla = { cultiu: '', regim: '', precedent: '', estat: '' };
         mostrarLlistaPlansAdobament();
     } catch (error) {
         mostrarNotificacio('Error carregant plans d\'adobament: ' + error.message, 'error');
@@ -220,6 +222,8 @@ function mostrarDetallPlaAdobament() {
         return;
     }
 
+    html += htmlFiltresPla(linies);
+
     // Taula de línies (edició en memòria)
     html += '<div style="overflow-x:auto;"><table class="taula-dades" style="min-width:1750px;"><thead><tr>';
     html += '<th>Parcel·la</th><th>Cultiu/Var.</th><th>Règim</th><th>Ha</th><th>Rend. esperat (kg/ha)</th><th>Producció (kg)</th>';
@@ -230,12 +234,17 @@ function mostrarDetallPlaAdobament() {
     html += '</tr></thead><tbody>';
 
     linies.forEach((linia, index) => {
+        if (!liniaPassaFiltre(linia)) return;
         const p = linia.parcelles || {};
         const esNova = !linia.id;
-        html += '<tr' + (esNova ? ' style="background:#f0f7ff;"' : '') + '>';
+        const faltenValors = [linia.rendiment_esperat, linia.n_necessari, linia.p_necessari, linia.k_necessari]
+            .some(v => v === null || v === undefined);
+        const fonsFila = faltenValors ? '#fff3e0' : (esNova ? '#f0f7ff' : '');
+        html += '<tr' + (fonsFila ? ' style="background:' + fonsFila + ';"' : '') + '>';
         html += '<td>' + (p.nom || '-') + (esNova ? ' <span style="font-size:10px; color:#1565c0;">(nova)</span>' : '') + (p.finca ? '<br><small style="color:#999;">' + p.finca + '</small>' : '') + '</td>';
         html += '<td>' + (p.cultiu || '-') + '<br><small>' + (p.varietat || '') + '</small></td>';
-        html += '<td>' + (p.regadiu ? 'Regadiu' : 'Secà') + '</td>';
+        html += '<td>' + (p.regadiu ? 'Regadiu' : 'Secà') +
+            '<br><a href="#" style="font-size:11px;" onclick="aplicarValorsMateixCultiuAccio(' + index + '); return false;">⇊ copiar a mateix cultiu</a></td>';
         html += '<td>' + (p.superficie || '-') + '</td>';
         html += campEditableNumeric(index, 'rendiment_esperat', linia.rendiment_esperat, 80);
         const produccioActual = produccioLiniaKg(linia);
@@ -277,6 +286,89 @@ function mostrarDetallPlaAdobament() {
     html += '</div>';
 
     container.innerHTML = html;
+}
+
+// ============================================================
+// FILTRES DE VISUALITZACIÓ (cultiu, règim, cultiu precedent, estat)
+// Només amaguen files: l'índex del staging es conserva, així que
+// editar, descartar i guardar funciona igual amb filtres actius.
+// ============================================================
+
+function liniaFaltenValors(l) {
+    return [l.rendiment_esperat, l.n_necessari, l.p_necessari, l.k_necessari]
+        .some(v => v === null || v === undefined);
+}
+
+function liniaPassaFiltre(l) {
+    const p = l.parcelles || {};
+    if (filtrePla.cultiu && normalitzarText(l.cultiu) !== filtrePla.cultiu) return false;
+    if (filtrePla.regim === 'regadiu' && !p.regadiu) return false;
+    if (filtrePla.regim === 'seca' && p.regadiu) return false;
+
+    const precedent = normalitzarText(l.cultiu_precedent);
+    if (filtrePla.precedent === '__BUIT__') {
+        if (precedent !== '') return false;
+    } else if (filtrePla.precedent && precedent !== filtrePla.precedent) {
+        return false;
+    }
+
+    if (filtrePla.estat === 'falten_valors' && !liniaFaltenValors(l)) return false;
+    if (filtrePla.estat === 'sense_sol' && l.ph !== null && l.ph !== undefined) return false;
+    if (filtrePla.estat === 'noves' && l.id) return false;
+    return true;
+}
+
+function htmlFiltresPla(linies) {
+    const cultius = {}, precedents = {};
+    linies.forEach(l => {
+        const c = normalitzarText(l.cultiu);
+        if (c) cultius[c] = l.cultiu;
+        const pr = normalitzarText(l.cultiu_precedent);
+        if (pr) precedents[pr] = l.cultiu_precedent;
+    });
+    const opcions = (obj, actual) => Object.keys(obj).sort().map(k =>
+        '<option value="' + k.replace(/"/g, '&quot;') + '"' + (actual === k ? ' selected' : '') + '>' + obj[k] + '</option>'
+    ).join('');
+    const sel = (valor, actual) => (valor === actual ? ' selected' : '');
+    const visibles = linies.filter(liniaPassaFiltre).length;
+
+    let h = '<div class="card" style="margin-bottom:12px; padding:10px 15px; display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap;">';
+
+    h += '<div><label style="display:block; font-size:12px; color:#666;">Cultiu</label>';
+    h += '<select onchange="canviarFiltrePla(\'cultiu\', this.value)"><option value="">Tots</option>' + opcions(cultius, filtrePla.cultiu) + '</select></div>';
+
+    h += '<div><label style="display:block; font-size:12px; color:#666;">Règim</label>';
+    h += '<select onchange="canviarFiltrePla(\'regim\', this.value)">' +
+        '<option value="">Tots</option>' +
+        '<option value="regadiu"' + sel('regadiu', filtrePla.regim) + '>Regadiu</option>' +
+        '<option value="seca"' + sel('seca', filtrePla.regim) + '>Secà</option></select></div>';
+
+    h += '<div><label style="display:block; font-size:12px; color:#666;">Cultiu precedent</label>';
+    h += '<select onchange="canviarFiltrePla(\'precedent\', this.value)"><option value="">Tots</option>' +
+        '<option value="__BUIT__"' + sel('__BUIT__', filtrePla.precedent) + '>(sense indicar)</option>' +
+        opcions(precedents, filtrePla.precedent) + '</select></div>';
+
+    h += '<div><label style="display:block; font-size:12px; color:#666;">Estat</label>';
+    h += '<select onchange="canviarFiltrePla(\'estat\', this.value)">' +
+        '<option value="">Totes</option>' +
+        '<option value="falten_valors"' + sel('falten_valors', filtrePla.estat) + '>Falten N/P/K o rendiment</option>' +
+        '<option value="sense_sol"' + sel('sense_sol', filtrePla.estat) + '>Sense dades de sòl</option>' +
+        '<option value="noves"' + sel('noves', filtrePla.estat) + '>Noves (sense guardar)</option></select></div>';
+
+    h += '<button type="button" class="btn-secondary" onclick="netejarFiltresPla()">Netejar filtres</button>';
+    h += '<span style="font-size:12px; color:#666;">Mostrant ' + visibles + ' de ' + linies.length + ' línies (els totals de dalt són del pla complet)</span>';
+    h += '</div>';
+    return h;
+}
+
+function canviarFiltrePla(camp, valor) {
+    filtrePla[camp] = valor;
+    mostrarDetallPlaAdobament();
+}
+
+function netejarFiltresPla() {
+    filtrePla = { cultiu: '', regim: '', precedent: '', estat: '' };
+    mostrarDetallPlaAdobament();
 }
 
 function tornarLlistaPlansAmbAvis() {
@@ -400,6 +492,11 @@ async function afegirCandidatsLiniesPlaAccio(plaId, campanya) {
     try {
         const resultat = await obtenirCandidatsLiniesPla(plaId, campanya);
 
+        // Evita duplicar parcel·les que ja són al staging (encara no guardades)
+        const idsStaging = new Set(liniesPlaStaging.map(l => l.parcella_id));
+        resultat.candidats = resultat.candidats.filter(c => !idsStaging.has(c.parcella_id));
+        resultat.senseNpk = resultat.senseNpk.filter(p => !idsStaging.has(p.parcella_id));
+
         if (resultat.candidats.length === 0) {
             mostrarNotificacio('No hi ha parcel·les noves per afegir (totes ja són al pla, o cap coincideix).', 'info');
         } else {
@@ -408,9 +505,14 @@ async function afegirCandidatsLiniesPlaAccio(plaId, campanya) {
         }
 
         if (resultat.senseNpk && resultat.senseNpk.length > 0) {
-            const llista = resultat.senseNpk.map(p => p.nom + ' (' + p.cultiu + ' / ' + p.varietat + ')').join('\n');
-            alert('⚠️ ' + resultat.senseNpk.length + ' parcel·les no tenen valor NPK de referència i s\'han omès.\n' +
-                'Cal afegir un àlies a npk_alies_varietat o revisar-ne el cultiu/varietat:\n\n' + llista);
+            const grups = {};
+            resultat.senseNpk.forEach(p => {
+                const clau = (p.cultiu || '-') + ' / ' + (p.varietat || '(sense varietat)');
+                grups[clau] = (grups[clau] || 0) + 1;
+            });
+            const llista = Object.keys(grups).map(k => '• ' + k + ': ' + grups[k] + ' parcel·les').join('\n');
+            alert('⚠️ ' + resultat.senseNpk.length + ' parcel·les s\'han afegit SENSE valors NPK ni rendiment de referència (files en taronja).\n' +
+                'Omple N/P/K i rendiment a la taula (hi ha l\'enllaç "copiar a mateix cultiu"), o afegeix aquests cultius/varietats a npk_valors_defecte:\n\n' + llista);
         }
 
         if (resultat.superficieSeca > 0 && !resultat.secaObligat) {
@@ -585,6 +687,35 @@ function descarregarCSVAdobament(csv, nomFitxer) {
     a.download = nomFitxer;
     a.click();
     URL.revokeObjectURL(url);
+}
+
+/**
+ * Copia rendiment i N/P/K de la línia indicada a les altres línies del mateix cultiu
+ * i règim (regadiu/secà) que encara els tinguin buits. No sobreescriu valors existents.
+ */
+function aplicarValorsMateixCultiuAccio(index) {
+    const origen = liniesPlaStaging[index];
+    const regim = !!(origen.parcelles && origen.parcelles.regadiu);
+    const cultiu = normalitzarText(origen.cultiu);
+    const camps = ['rendiment_esperat', 'n_necessari', 'p_necessari', 'k_necessari'];
+    let afectades = 0;
+
+    liniesPlaStaging.forEach((l, i) => {
+        if (i === index) return;
+        if (normalitzarText(l.cultiu) !== cultiu) return;
+        if (!!(l.parcelles && l.parcelles.regadiu) !== regim) return;
+        let canviada = false;
+        camps.forEach(c => {
+            if ((l[c] === null || l[c] === undefined) && origen[c] !== null && origen[c] !== undefined) {
+                l[c] = origen[c];
+                canviada = true;
+            }
+        });
+        if (canviada) afectades++;
+    });
+
+    mostrarNotificacio(afectades + ' línies actualitzades amb els valors de ' + ((origen.parcelles && origen.parcelles.nom) || 'la línia') + '. Revisa-ho i guarda.', 'info');
+    mostrarDetallPlaAdobament();
 }
 
 console.log('✅ Plans adobament UI v2 carregat (patró staging)');

@@ -267,7 +267,8 @@ async function obtenirCandidatsLiniesPla(plaId, campanya) {
                 cultiu: parcella.cultiu,
                 varietat: parcella.varietat
             });
-            continue;
+            // NO es descarta: s'afegeix igualment amb N/P/K i rendiment buits (marcada
+            // amb _senseNpk) perquè l'usuari ho ompli a la taula sense afegir-la a mà.
         }
 
         // NOTA: id absent expressament — indica a la UI que és una línia
@@ -277,10 +278,11 @@ async function obtenirCandidatsLiniesPla(plaId, campanya) {
             pla_id: plaId,
             parcella_id: parcella.id,
             cultiu: parcella.cultiu,
-            rendiment_esperat: npk.rendiment_kg_ha,
-            n_necessari: npk.n_kg_ha,
-            p_necessari: npk.p2o5_kg_ha,
-            k_necessari: npk.k2o_kg_ha,
+            rendiment_esperat: npk ? npk.rendiment_kg_ha : null,
+            n_necessari: npk ? npk.n_kg_ha : null,
+            p_necessari: npk ? npk.p2o5_kg_ha : null,
+            k_necessari: npk ? npk.k2o_kg_ha : null,
+            _senseNpk: !npk,
             ph: null, n_sol: null, p_sol: null, k_sol: null, materia_organica: null,
             cultiu_precedent: null, mesures_emissions: null, aplicacions_previstes: [],
             parcelles: parcella
