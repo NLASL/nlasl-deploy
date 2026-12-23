@@ -16,6 +16,16 @@ const CULTIUS_EXCLOSOS_PLA_ADOBAMENT = [
 // aquí, per defecte, se suma tot el secà de la campanya. Ajustar si cal.
 const LLINDAR_SECA_HA = 10;
 
+// Cultius permanents (arbres): el cultiu de la campanya següent és el mateix.
+// La resta (cereals, lleguminoses...) són anuals: en una campanya sense DUN
+// s'han de confirmar (cultiu pendent) abans de calcular necessitats.
+const CULTIUS_PERMANENTS_PLA = ['PRESSEC', 'NECTARINA', 'ALBERCOC', 'PARAGUAYO', 'PRUNER',
+    'CIRERER', 'POMERA', 'PERERA', 'OLIVERA', 'AMETLLER'];
+
+function esCultiuPermanent(cultiu) {
+    return CULTIUS_PERMANENTS_PLA.includes(normalitzarText(cultiu));
+}
+
 // ============================================================
 // UTILITATS DE NORMALITZACIÓ / MATCHING
 // ============================================================
@@ -80,30 +90,170 @@ function trobarNpkPerParcella(parcella, npkDefault, alies) {
 }
 
 /**
- * Carrega les parcel·les actives de la campanya (regadiu i secà) i en separa:
+ * Clau polígon:parcel·la:recinte d'una parcel·la (p.ex. "23:226:2"), a partir del
+ * camp sigpac o, si no, del nom ("... 23-226-Rec.2"). Serveix per creuar amb la sembra.
+ */
+function clauSigpacParcella(parcella) {
+    const clau = (text, re) => {
+        const m = (text || '').toString().match(re);
+        return m ? (+m[1]) + ':' + (+m[2]) + ':' + (+m[3]) : null;
+    };
+    return clau(parcella.sigpac, /(\d+):(\d+):(\d+)\s*$/) || clau(parcella.nom, /(\d+)-(\d+)-Rec\.(\d+)/i);
+}
+
+/** Etiqueta "CULTIU VARIETAT" d'una parcel·la (format del cultiu precedent). */
+function etiquetaCultiuParcella(parcella) {
+    return ((parcella.cultiu || '') + (parcella.varietat ? ' ' + parcella.varietat : '')).trim();
+}
+
+/**
+ * Carrega les parcel·les actives de la campanya (regadiu i secà). Si la campanya
+ * encara no té parcel·les (DUN pendent d'importar), usa la campanya anterior com a BASE.
+ * - totes: totes les parcel·les (també guaret/forestal...)
  * - conreus: totes menys els cultius exclosos (guaret, forestal, improductiu)
  * - automatiques: les que s'han de proposar al pla:
- *     · totes les de regadiu
- *     · les de secà NOMÉS si la superfície total de secà supera LLINDAR_SECA_HA
+ *     · campanya amb DUN: tot el regadiu + el secà només si supera LLINDAR_SECA_HA
+ *     · campanya base (sense DUN): tot (regadiu i secà), perquè el cultiu real encara
+ *       no és a la taula i la sembra el determinarà
  */
 async function obtenirParcellesPla(campanya) {
-    const { data, error } = await supabaseClient
-        .from('parcelles')
-        .select('*')
-        .eq('actiu', true)
-        .eq('campanya', campanya);
-    if (error) throw error;
+    const consulta = async (c) => {
+        const { data, error } = await supabaseClient
+            .from('parcelles')
+            .select('*')
+            .eq('actiu', true)
+            .eq('campanya', c);
+        if (error) throw error;
+        return data || [];
+    };
 
-    const conreus = (data || []).filter(p =>
+    let totes = await consulta(campanya);
+    let campanyaBase = campanya;
+    if (totes.length === 0) {
+        totes = await consulta(campanya - 1);
+        campanyaBase = campanya - 1;
+    }
+    const esBase = campanyaBase !== campanya;
+
+    const conreus = totes.filter(p =>
         !CULTIUS_EXCLOSOS_PLA_ADOBAMENT.includes(normalitzarText(p.cultiu))
     );
     const superficieSeca = conreus
         .filter(p => !p.regadiu)
         .reduce((suma, p) => suma + (parseFloat(p.superficie) || 0), 0);
-    const secaObligat = superficieSeca > LLINDAR_SECA_HA;
+    const secaObligat = esBase || superficieSeca > LLINDAR_SECA_HA;
     const automatiques = conreus.filter(p => p.regadiu || secaObligat);
 
-    return { conreus, automatiques, superficieSeca, secaObligat };
+    return { totes, conreus, automatiques, superficieSeca, secaObligat, campanyaBase, esBase };
+}
+
+async function carregarReferenciesNpk() {
+    const { data: npkDefault, error: errNpk } = await supabaseClient
+        .from('npk_valors_defecte').select('*').eq('actiu', true);
+    if (errNpk) throw errNpk;
+    const { data: alies, error: errAlies } = await supabaseClient
+        .from('npk_alies_varietat').select('*');
+    if (errAlies) throw errAlies;
+    return { npkDefault: npkDefault || [], alies: alies || [] };
+}
+
+/**
+ * Llegeix el text de sembra enganxat. Format, una línia per recinte:
+ *     SIGPAC ; CULTIU ; HECTÀREES (opcional)
+ *     25900:0:0:23:226:2;ORDI;1,81
+ * Les línies buides o que comencen per # s'ignoren.
+ */
+function parsejarSembra(text) {
+    const files = [], errors = [];
+    (text || '').split(/\r?\n/).forEach((linia, i) => {
+        const net = linia.trim();
+        if (!net || net.startsWith('#')) return;
+        const camps = net.split(/[;\t]/).map(c => c.trim());
+        const m = (camps[0] || '').match(/(\d+):(\d+):(\d+)\s*$/);
+        if (!m || !camps[1]) { errors.push('Línia ' + (i + 1) + ': ' + net); return; }
+        files.push({
+            clau: (+m[1]) + ':' + (+m[2]) + ':' + (+m[3]),
+            cultiu: camps[1].toUpperCase(),
+            ha: camps[2] ? (parseFloat(camps[2].replace(',', '.')) || null) : null
+        });
+    });
+    return { files, errors };
+}
+
+/**
+ * Aplica la sembra (cultiu real de la campanya) a les línies del pla en edició (staging).
+ * Creua per polígon:parcel·la:recinte, canvia el cultiu de la línia, omple el cultiu
+ * precedent (cultiu de la campanya base) si és buit i recalcula N/P/K i rendiment.
+ * Si el recinte és una parcel·la de guaret/forestal de la base, també l'afegeix.
+ * Retorna un informe amb tot el que no ha pogut creuar o no quadra.
+ */
+async function aplicarSembraAPla(plaId, campanya, filesSembra, liniesStaging) {
+    const { totes } = await obtenirParcellesPla(campanya);
+    const { npkDefault, alies } = await carregarReferenciesNpk();
+
+    const perClau = {};
+    filesSembra.forEach(f => {
+        if (!perClau[f.clau]) perClau[f.clau] = { cultius: [], ha: 0, haComplet: true };
+        const g = perClau[f.clau];
+        if (!g.cultius.includes(f.cultiu)) g.cultius.push(f.cultiu);
+        if (f.ha === null) g.haComplet = false; else g.ha += f.ha;
+    });
+
+    const parcellesPerClau = {};
+    totes.forEach(p => {
+        const k = clauSigpacParcella(p);
+        if (k) (parcellesPerClau[k] = parcellesPerClau[k] || []).push(p);
+    });
+
+    const informe = { actualitzades: 0, afegides: 0, senseParcella: [], superficieDiferent: [],
+        cultiusEnConflicte: [], senseNpk: [] };
+
+    for (const clau of Object.keys(perClau)) {
+        const g = perClau[clau];
+        const cultiu = g.cultius[0];
+        if (g.cultius.length > 1) informe.cultiusEnConflicte.push(clau + ': ' + g.cultius.join(' / '));
+
+        const parcs = parcellesPerClau[clau];
+        if (!parcs) { informe.senseParcella.push(clau + ' (' + cultiu + (g.haComplet ? ', ' + g.ha.toFixed(2) + ' Ha' : '') + ')'); continue; }
+
+        const haParcelles = parcs.reduce((suma, p) => suma + (parseFloat(p.superficie) || 0), 0);
+        if (g.haComplet && Math.abs(haParcelles - g.ha) > 0.02) {
+            informe.superficieDiferent.push(clau + ': sembra ' + g.ha.toFixed(2) + ' Ha, parcel·les ' + haParcelles.toFixed(2) + ' Ha');
+        }
+
+        for (const parcella of parcs) {
+            const delsBase = Number(parcella.campanya) < Number(campanya);
+            let linia = liniesStaging.find(l => l.parcella_id === parcella.id);
+            if (!linia) {
+                linia = {
+                    _key: 'sembra-' + parcella.id, pla_id: plaId, parcella_id: parcella.id,
+                    cultiu: parcella.cultiu, rendiment_esperat: null,
+                    n_necessari: null, p_necessari: null, k_necessari: null,
+                    ph: null, n_sol: null, p_sol: null, k_sol: null, materia_organica: null,
+                    cultiu_precedent: null, mesures_emissions: null, aplicacions_previstes: [],
+                    parcelles: parcella
+                };
+                liniesStaging.push(linia);
+                informe.afegides++;
+            } else {
+                informe.actualitzades++;
+            }
+
+            linia.cultiu = cultiu;
+            linia._cultiuPendent = false;
+            if (!linia.cultiu_precedent && delsBase) linia.cultiu_precedent = etiquetaCultiuParcella(parcella);
+
+            const varietat = normalitzarText(cultiu) === normalitzarText(parcella.cultiu) ? parcella.varietat : '';
+            const npk = trobarNpkPerParcella({ cultiu: cultiu, varietat: varietat, regadiu: parcella.regadiu }, npkDefault, alies);
+            linia.rendiment_esperat = npk ? npk.rendiment_kg_ha : null;
+            linia.n_necessari = npk ? npk.n_kg_ha : null;
+            linia.p_necessari = npk ? npk.p2o5_kg_ha : null;
+            linia.k_necessari = npk ? npk.k2o_kg_ha : null;
+            linia._senseNpk = !npk;
+            if (!npk) informe.senseNpk.push(cultiu + (parcella.regadiu ? ' (regadiu)' : ' (secà)'));
+        }
+    }
+    return informe;
 }
 
 // ============================================================
@@ -177,7 +327,7 @@ async function deletePlaAdobament(id) {
 async function getLiniesPla(plaId) {
     const { data, error } = await supabaseClient
         .from('plans_adobament_linies')
-        .select('*, parcelles(nom, sigpac, cultiu, varietat, superficie, finca, regadiu)')
+        .select('*, parcelles(nom, sigpac, cultiu, varietat, superficie, finca, regadiu, campanya)')
         .eq('pla_id', plaId);
     if (error) throw error;
     return data || [];
@@ -233,7 +383,7 @@ async function deleteLiniaPla(id) {
  * No repeteix parcel·les que ja tenen línia creada al pla.
  */
 async function obtenirCandidatsLiniesPla(plaId, campanya) {
-    const { automatiques: parcelles, superficieSeca, secaObligat } = await obtenirParcellesPla(campanya);
+    const { automatiques: parcelles, superficieSeca, secaObligat, campanyaBase, esBase } = await obtenirParcellesPla(campanya);
 
     const { data: npkDefault, error: errNpk } = await supabaseClient
         .from('npk_valors_defecte')
@@ -255,12 +405,20 @@ async function obtenirCandidatsLiniesPla(plaId, campanya) {
 
     const candidats = [];
     const senseNpk = [];
+    let pendentsCultiu = 0;
 
     for (const parcella of parcelles) {
         if (jaAfegides.has(parcella.id)) continue;
 
-        const npk = trobarNpkPerParcella(parcella, npkDefault, alies);
-        if (!npk) {
+        // Parcel·la de la campanya base (sense DUN nova): el cultiu precedent és el de la base.
+        // Si és un cultiu anual no se sap què hi haurà: cultiu pendent, sense N/P/K automàtic.
+        const delsBase = Number(parcella.campanya) < Number(campanya);
+        const pendentCultiu = delsBase && !esCultiuPermanent(parcella.cultiu);
+        const npk = pendentCultiu ? null : trobarNpkPerParcella(parcella, npkDefault, alies);
+
+        if (pendentCultiu) {
+            pendentsCultiu++;
+        } else if (!npk) {
             senseNpk.push({
                 parcella_id: parcella.id,
                 nom: parcella.nom,
@@ -282,14 +440,16 @@ async function obtenirCandidatsLiniesPla(plaId, campanya) {
             n_necessari: npk ? npk.n_kg_ha : null,
             p_necessari: npk ? npk.p2o5_kg_ha : null,
             k_necessari: npk ? npk.k2o_kg_ha : null,
-            _senseNpk: !npk,
+            _senseNpk: !npk && !pendentCultiu,
+            _cultiuPendent: pendentCultiu,
             ph: null, n_sol: null, p_sol: null, k_sol: null, materia_organica: null,
-            cultiu_precedent: null, mesures_emissions: null, aplicacions_previstes: [],
+            cultiu_precedent: delsBase ? etiquetaCultiuParcella(parcella) : null,
+            mesures_emissions: null, aplicacions_previstes: [],
             parcelles: parcella
         });
     }
 
-    return { candidats, parcellesJaExistents: jaAfegides.size, senseNpk, superficieSeca, secaObligat };
+    return { candidats, parcellesJaExistents: jaAfegides.size, senseNpk, superficieSeca, secaObligat, campanyaBase, esBase, pendentsCultiu };
 }
 
 /**
@@ -307,7 +467,7 @@ async function guardarLiniesPla(plaId, liniesStaging, liniesOriginals) {
         await deleteLiniaPla(id);
     }
 
-    const campsEditables = ['cultiu_precedent', 'ph', 'n_sol', 'p_sol', 'k_sol',
+    const campsEditables = ['cultiu', 'cultiu_precedent', 'ph', 'n_sol', 'p_sol', 'k_sol',
         'materia_organica', 'n_necessari', 'p_necessari', 'k_necessari',
         'rendiment_esperat', 'mesures_emissions', 'aplicacions_previstes'];
 

@@ -201,10 +201,19 @@ function mostrarDetallPlaAdobament() {
     // Nota: la capçalera del pla (assessor/data/estat) es continua desant a l'instant (onblur),
     // ja que no forma part de les línies en edició. Només les línies segueixen el patró staging.
 
+    const campanyesBase = [...new Set(linies.map(l => l.parcelles && l.parcelles.campanya)
+        .filter(c => c && Number(c) < Number(pla.campanya)))];
+    if (campanyesBase.length > 0) {
+        html += '<div style="background:#fff8e1; border:1px solid #ffe082; border-radius:6px; padding:8px 12px; margin-bottom:12px; font-size:12px;">' +
+            'ℹ️ Algunes línies es basen en parcel·les de la campanya ' + campanyesBase.join(', ') +
+            ' (DUN ' + pla.campanya + ' pendent d\'importar). El cultiu precedent és el d\'aquella campanya; cal confirmar el cultiu actual.</div>';
+    }
+
     // Accions
     html += '<div style="margin-bottom:15px; display:flex; align-items:center; gap:10px;">';
     html += '<button class="btn-secondary" onclick="afegirCandidatsLiniesPlaAccio(\'' + pla.id + '\', ' + pla.campanya + ')">⚙️ Afegir línies (regadiu + secà)</button>';
     html += '<button class="btn-secondary" onclick="obrirSelectorAfegirParcellaManual()">➕ Afegir parcel·la manualment</button>';
+    html += '<button class="btn-secondary" onclick="obrirModalSembraAccio()">🌾 Aplicar sembra (cultiu campanya)</button>';
     html += '<button class="btn-secondary" onclick="exportarResumPlaAdobamentCSV()">📥 Exportar CSV</button>';
     html += '<button class="btn-secondary" onclick="exportarPrevisioCultiusCSV()">📊 Previsió cultius (gestoria)</button>';
     html += '<button class="btn-secondary" onclick="imprimirPlaAdobament()">🖨️ Imprimir / PDF per signar</button>';
@@ -239,10 +248,15 @@ function mostrarDetallPlaAdobament() {
         const esNova = !linia.id;
         const faltenValors = [linia.rendiment_esperat, linia.n_necessari, linia.p_necessari, linia.k_necessari]
             .some(v => v === null || v === undefined);
-        const fonsFila = faltenValors ? '#fff3e0' : (esNova ? '#f0f7ff' : '');
+        const fonsFila = (faltenValors || linia._cultiuPendent) ? '#fff3e0' : (esNova ? '#f0f7ff' : '');
         html += '<tr' + (fonsFila ? ' style="background:' + fonsFila + ';"' : '') + '>';
         html += '<td>' + (p.nom || '-') + (esNova ? ' <span style="font-size:10px; color:#1565c0;">(nova)</span>' : '') + (p.finca ? '<br><small style="color:#999;">' + p.finca + '</small>' : '') + '</td>';
-        html += '<td>' + (p.cultiu || '-') + '<br><small>' + (p.varietat || '') + '</small></td>';
+        const etCultiu = etiquetaCultiuLinia(linia);
+        html += '<td><input type="text" list="llista-cultius-pla" value="' + etCultiu.cultiu.replace(/"/g, '&quot;') + '" ' +
+            'style="width:110px;' + (linia._cultiuPendent ? ' border:2px solid #e65100;' : '') + '" ' +
+            'onchange="canviarCultiuLiniaAccio(' + index + ', this.value)">' +
+            (linia._cultiuPendent ? '<br><small style="color:#e65100;">⚠ confirmar cultiu</small>' : '') +
+            '<br><small>' + etCultiu.varietat + '</small></td>';
         html += '<td>' + (p.regadiu ? 'Regadiu' : 'Secà') +
             '<br><a href="#" style="font-size:11px;" onclick="aplicarValorsMateixCultiuAccio(' + index + '); return false;">⇊ copiar a mateix cultiu</a></td>';
         html += '<td>' + (p.superficie || '-') + '</td>';
@@ -358,6 +372,9 @@ function htmlFiltresPla(linies) {
     h += '<button type="button" class="btn-secondary" onclick="netejarFiltresPla()">Netejar filtres</button>';
     h += '<span style="font-size:12px; color:#666;">Mostrant ' + visibles + ' de ' + linies.length + ' línies (els totals de dalt són del pla complet)</span>';
     h += '</div>';
+    const suggerits = Object.assign({ 'ORDI': 'ORDI', 'BLAT': 'BLAT', 'BLAT TOU': 'BLAT TOU', 'TRITICALE': 'TRITICALE',
+        'PÈSOL': 'PÈSOL', 'GUARET': 'GUARET' }, cultius);
+    h += '<datalist id="llista-cultius-pla">' + Object.keys(suggerits).sort().map(k => '<option value="' + suggerits[k] + '">').join('') + '</datalist>';
     return h;
 }
 
@@ -515,6 +532,11 @@ async function afegirCandidatsLiniesPlaAccio(plaId, campanya) {
                 'Omple N/P/K i rendiment a la taula (hi ha l\'enllaç "copiar a mateix cultiu"), o afegeix aquests cultius/varietats a npk_valors_defecte:\n\n' + llista);
         }
 
+        if (resultat.esBase) {
+            mostrarNotificacio('La campanya ' + campanya + ' encara no té parcel·les (DUN pendent): s\'ha usat la base ' + resultat.campanyaBase + '. ' +
+                resultat.pendentsCultiu + ' línies tenen el cultiu per confirmar: usa "Aplicar sembra" o edita el cultiu.', 'info');
+        }
+
         if (resultat.superficieSeca > 0 && !resultat.secaObligat) {
             mostrarNotificacio('Secà total: ' + resultat.superficieSeca.toFixed(2) + ' Ha (≤ ' + LLINDAR_SECA_HA +
                 ' Ha). No s\'ha proposat; si cal, afegeix-lo manualment.', 'info');
@@ -577,7 +599,9 @@ function confirmarAfegirParcellaManual(disponibles) {
         rendiment_esperat: null,
         n_necessari: null, p_necessari: null, k_necessari: null,
         ph: null, n_sol: null, p_sol: null, k_sol: null, materia_organica: null,
-        cultiu_precedent: null, mesures_emissions: null, aplicacions_previstes: [],
+        cultiu_precedent: Number(parcella.campanya) < Number(plaAdobamentActual.campanya) ? etiquetaCultiuParcella(parcella) : null,
+        _cultiuPendent: Number(parcella.campanya) < Number(plaAdobamentActual.campanya) && !esCultiuPermanent(parcella.cultiu),
+        mesures_emissions: null, aplicacions_previstes: [],
         parcelles: parcella
     });
 
@@ -644,7 +668,7 @@ function exportarResumPlaAdobamentCSV() {
     linies.forEach(l => {
         const p = l.parcelles || {};
         csv += [
-            p.nom || '', p.finca || '', p.cultiu || '', p.varietat || '', p.regadiu ? 'Regadiu' : 'Secà',
+            p.nom || '', p.finca || '', etiquetaCultiuLinia(l).cultiu, etiquetaCultiuLinia(l).varietat, p.regadiu ? 'Regadiu' : 'Secà',
             p.superficie ?? '', l.rendiment_esperat ?? '', produccioLiniaKg(l) ?? '',
             l.cultiu_precedent || '', l.ph ?? '', l.n_sol ?? '', l.p_sol ?? '', l.k_sol ?? '',
             l.materia_organica ?? '', l.n_necessari ?? '', l.p_necessari ?? '', l.k_necessari ?? ''
@@ -718,6 +742,86 @@ function aplicarValorsMateixCultiuAccio(index) {
     mostrarDetallPlaAdobament();
 }
 
+// ============================================================
+// CULTIU DE LA LÍNIA (pot ser diferent del de la parcel·la base) + SEMBRA
+// ============================================================
+
+function etiquetaCultiuLinia(l) {
+    const p = l.parcelles || {};
+    const cultiu = l.cultiu || p.cultiu || '';
+    const varietat = normalitzarText(cultiu) === normalitzarText(p.cultiu) ? (p.varietat || '') : '';
+    return { cultiu: cultiu, varietat: varietat };
+}
+
+async function canviarCultiuLiniaAccio(index, valor) {
+    const linia = liniesPlaStaging[index];
+    const nou = (valor || '').trim().toUpperCase();
+    if (!nou || normalitzarText(nou) === normalitzarText(linia.cultiu)) { mostrarDetallPlaAdobament(); return; }
+
+    linia.cultiu = nou;
+    linia._cultiuPendent = false;
+    try {
+        const { npkDefault, alies } = await carregarReferenciesNpk();
+        const p = linia.parcelles || {};
+        const varietat = normalitzarText(nou) === normalitzarText(p.cultiu) ? p.varietat : '';
+        const npk = trobarNpkPerParcella({ cultiu: nou, varietat: varietat, regadiu: p.regadiu }, npkDefault, alies);
+        linia.rendiment_esperat = npk ? npk.rendiment_kg_ha : null;
+        linia.n_necessari = npk ? npk.n_kg_ha : null;
+        linia.p_necessari = npk ? npk.p2o5_kg_ha : null;
+        linia.k_necessari = npk ? npk.k2o_kg_ha : null;
+        mostrarNotificacio(npk
+            ? 'Valors NPK de referència aplicats per a ' + nou + '.'
+            : 'No hi ha NPK de referència per a ' + nou + ': omple N/P/K i rendiment (s\'han buidat els del cultiu anterior).',
+            npk ? 'success' : 'warning');
+    } catch (error) {
+        mostrarNotificacio('Error buscant NPK: ' + error.message, 'error');
+    }
+    mostrarDetallPlaAdobament();
+}
+
+function obrirModalSembraAccio() {
+    let html = '<div class="modal-overlay" id="modal-sembra-pla">';
+    html += '<div class="modal-content" style="max-width:640px;">';
+    html += '<h3>🌾 Aplicar sembra (cultiu de la campanya ' + plaAdobamentActual.campanya + ')</h3>';
+    html += '<p style="font-size:12px; color:#666;">Una línia per recinte: <code>SIGPAC;CULTIU;HA</code> (les Ha són opcionals i serveixen per validar). ' +
+        'Exemple: <code>25900:0:0:23:226:2;ORDI;1,81</code>. Canvia el cultiu de la línia, omple el cultiu precedent ' +
+        '(cultiu de la campanya base) i recalcula N/P/K. Els canvis no es guarden fins que premis "Guardar canvis".</p>';
+    html += '<textarea id="sembra-text" rows="14" style="width:100%; font-family:monospace; font-size:12px;"></textarea>';
+    html += '<div class="modal-actions">';
+    html += '<button class="btn-primary" onclick="confirmarSembraAccio()">Aplicar</button>';
+    html += '<button class="btn-secondary" onclick="tancarModal(\'modal-sembra-pla\')">Cancel·lar</button>';
+    html += '</div></div></div>';
+    document.body.insertAdjacentHTML('beforeend', html);
+}
+
+async function confirmarSembraAccio() {
+    const text = document.getElementById('sembra-text').value;
+    const { files, errors } = parsejarSembra(text);
+    if (files.length === 0) {
+        mostrarNotificacio('No s\'ha reconegut cap línia. Format: SIGPAC;CULTIU;HA', 'warning');
+        return;
+    }
+
+    try {
+        const informe = await aplicarSembraAPla(plaAdobamentActual.id, plaAdobamentActual.campanya, files, liniesPlaStaging);
+        tancarModal('modal-sembra-pla');
+
+        let msg = 'Sembra aplicada: ' + informe.actualitzades + ' línies actualitzades, ' + informe.afegides + ' afegides.\n';
+        const bloc = (titol, llista) => { if (llista.length) msg += '\n' + titol + ':\n• ' + llista.join('\n• ') + '\n'; };
+        bloc('⚠️ Sense parcel·la a la base (cal crear-la o importar la DUN)', informe.senseParcella);
+        bloc('⚠️ Superfície diferent entre sembra i parcel·les', informe.superficieDiferent);
+        bloc('⚠️ Més d\'un cultiu pel mateix recinte (s\'ha usat el primer)', informe.cultiusEnConflicte);
+        bloc('⚠️ Línies de format no reconegut', errors);
+        const sensenpk = [...new Set(informe.senseNpk)];
+        bloc('ℹ️ Sense NPK de referència (omple-ho a la taula)', sensenpk);
+        alert(msg);
+
+        mostrarDetallPlaAdobament();
+    } catch (error) {
+        mostrarNotificacio('Error aplicant la sembra: ' + error.message, 'error');
+    }
+}
+
 console.log('✅ Plans adobament UI v2 carregat (patró staging)');
 
 // ============================================================
@@ -766,7 +870,7 @@ function imprimirPlaAdobament() {
         const tipusAdob = (l.aplicacions_previstes && l.aplicacions_previstes[0] && l.aplicacions_previstes[0].tipus_adob) || '';
         html += '<tr>';
         [
-            p.nom || '', p.finca || '', (p.cultiu || '') + (p.varietat ? '/' + p.varietat : ''),
+            p.nom || '', p.finca || '', etiquetaCultiuLinia(l).cultiu + (etiquetaCultiuLinia(l).varietat ? '/' + etiquetaCultiuLinia(l).varietat : ''),
             p.regadiu ? 'Regadiu' : 'Secà', p.superficie ?? '', l.rendiment_esperat ?? '', produccioLiniaKg(l) ?? '', l.cultiu_precedent || '',
             l.ph ?? '', l.n_sol ?? '', l.p_sol ?? '', l.k_sol ?? '', l.materia_organica ?? '',
             l.n_necessari ?? '', l.p_necessari ?? '', l.k_necessari ?? '',
