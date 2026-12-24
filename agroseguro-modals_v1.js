@@ -662,6 +662,9 @@ function renderTaulaParcellesDetall(parcelles, polissaId, campanya) {
             <button class="btn btn-primary btn-sm" onclick="obrirModalNovaParcel·la('${polissaId}', ${campanya})">
                 ➕ Nova Parcel·la
             </button>
+            <button class="btn btn-secondary btn-sm" onclick="obrirModalImportarParcellesPolissa('${polissaId}', ${campanya})">
+                📥 Importar de la pòlissa
+            </button>
         </div>
 
         ${parcelles.length === 0 ? `
@@ -2213,6 +2216,245 @@ async function carregarCollitaReal(polissa, parcelles) {
     } catch (error) {
         console.error('Error carregant collita real:', error);
         return resultatBuit;
+    }
+}
+
+// ============================================================
+// IMPORTAR PARCEL·LES DE LA PÒLISSA
+// Actualitza EN LLOC les parcel·les existents (conserva id, vincles amb sinistres i
+// amb la taula Parcel·les) i afegeix les que falten. No esborra res: les parcel·les
+// de SAO que no són a la pòlissa només s'avisen.
+// Format, una línia per parcel·la separada per ";":
+//   num_par;sigpac;cultiu_codi;cultiu_nom;varietat_codi;superficie_ha;num_unitats;any_plantacio;edat;produccio_kg;preu_kg;desti
+// ============================================================
+
+let importPolissaPla = null;
+
+// "25:900:0:0:24:207:3" (format pòlissa) -> "25900:0:0:24:207:3" (format SAO). Si ja és de SAO, es deixa igual.
+function sigpacFormatSAO(text) {
+    const parts = String(text || '').trim().split(':');
+    if (parts.length === 7) {
+        return [parts[0] + String(parts[1]).padStart(3, '0')].concat(parts.slice(2)).join(':');
+    }
+    return parts.join(':');
+}
+
+// Clau polígon:parcel·la:recinte d'un SIGPAC o d'un nom tipus "... 23-226-Rec.2"
+function clauRecinteSigpac(text) {
+    const s = String(text || '');
+    let m = s.match(/(\d+):(\d+):(\d+)\s*$/) || s.match(/(\d+)-(\d+)-Rec\.(\d+)/i);
+    return m ? (+m[1]) + ':' + (+m[2]) + ':' + (+m[3]) : null;
+}
+
+function municipiSigpacSAO(text) {
+    const m = String(text || '').match(/^\s*(\d+):\d+:\d+:\d+:\d+:\d+\s*$/);
+    return m ? m[1] : null;
+}
+
+function parsejarParcellesPolissa(text) {
+    const files = [], errors = [];
+    const num = s => { const n = parseFloat(String(s).replace(',', '.')); return isNaN(n) ? null : n; };
+    String(text || '').split(/\r?\n/).forEach((linia, i) => {
+        const net = linia.trim();
+        if (!net || net.startsWith('#') || /^num_par/i.test(net)) return;
+        const c = net.split(';').map(x => x.trim());
+        if (c.length < 11 || !c[0] || !c[1]) { errors.push('Línia ' + (i + 1) + ': ' + net); return; }
+        files.push({
+            num_par: c[0], sigpac: sigpacFormatSAO(c[1]), cultiu_codi: c[2], cultiu_nom: c[3],
+            varietat_codi: c[4], superficie_ha: num(c[5]), num_unitats: num(c[6]), any_plantacio: num(c[7]),
+            edat: num(c[8]), produccio_kg: num(c[9]), preu_kg: num(c[10]), desti: c[11] || null
+        });
+    });
+    return { files, errors };
+}
+
+// Decideix què es farà amb cada línia (pura, sense accedir a la base de dades)
+function construirPlaImportParcellesPolissa(files, existents, idsAmbSinistre) {
+    const perNum = {};
+    const duplicats = [];
+    existents.forEach(e => {
+        if (perNum[e.num_par]) duplicats.push(e.num_par); else perNum[e.num_par] = e;
+    });
+    const usats = new Set();
+    const accions = [];
+    files.forEach(f => {
+        const e = perNum[f.num_par];
+        if (e && !usats.has(e.id)) {
+            usats.add(e.id);
+            const canviaRecinte = clauRecinteSigpac(e.sigpac) !== clauRecinteSigpac(f.sigpac);
+            const canviaKg = Math.round(e.produccio_kg || 0) !== Math.round(f.produccio_kg || 0);
+            const canviaHa = Math.abs((e.superficie_ha || 0) - (f.superficie_ha || 0)) > 0.0049;
+            accions.push({ tipus: 'update', fila: f, existent: e, canviaRecinte, canviaKg, canviaHa,
+                sense_canvis: !canviaRecinte && !canviaKg && !canviaHa,
+                ambSinistre: idsAmbSinistre.has(e.id) && (canviaRecinte || canviaKg) });
+        } else {
+            accions.push({ tipus: 'insert', fila: f });
+        }
+    });
+    const sobrants = existents.filter(e => !usats.has(e.id));
+    return { accions, sobrants, duplicats };
+}
+
+async function obrirModalImportarParcellesPolissa(polissaId, campanya) {
+    importPolissaPla = null;
+    const modal = document.createElement('div');
+    modal.className = 'modal-overlay';
+    modal.id = 'modal-import-polissa';
+    modal.innerHTML = `
+        <div class="modal-content" style="max-width:900px;">
+            <div class="modal-header">
+                <h2>📥 Importar parcel·les de la pòlissa ${campanya}</h2>
+                <button class="modal-close" onclick="tancarModal('modal-import-polissa')">✕</button>
+            </div>
+            <div class="modal-body">
+                <p style="font-size:12px;color:#666;">Enganxa una línia per parcel·la, separada per <code>;</code>:<br>
+                <code>num_par;sigpac;cultiu_codi;cultiu_nom;varietat_codi;superficie_ha;num_unitats;any_plantacio;edat;produccio_kg;preu_kg;desti</code><br>
+                S'actualitzen en lloc les parcel·les amb el mateix <strong>num_par</strong> i s'afegeixen les que falten. No s'esborra res.</p>
+                <textarea id="import-polissa-text" rows="12" style="width:100%;font-family:monospace;font-size:12px;"></textarea>
+                <div id="import-polissa-previsualitzacio" style="margin-top:12px;"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" onclick="tancarModal('modal-import-polissa')">Cancel·lar</button>
+                <button type="button" class="btn btn-info" onclick="previsualitzarImportParcellesPolissa('${polissaId}', ${campanya})">🔍 Previsualitzar</button>
+                <button type="button" class="btn btn-primary" id="boto-aplicar-import-polissa" style="display:none;" onclick="aplicarImportParcellesPolissa()">✅ Aplicar</button>
+            </div>
+        </div>`;
+    document.body.appendChild(modal);
+}
+
+async function previsualitzarImportParcellesPolissa(polissaId, campanya) {
+    const div = document.getElementById('import-polissa-previsualitzacio');
+    const botoAplicar = document.getElementById('boto-aplicar-import-polissa');
+    try {
+        const { files, errors } = parsejarParcellesPolissa(document.getElementById('import-polissa-text').value);
+        if (files.length === 0) { mostrarNotificacio('No s\'ha reconegut cap línia', 'warning'); return; }
+
+        const existents = await carregarParcelles(polissaId);
+        let idsAmbSinistre = new Set();
+        if (existents.length > 0) {
+            const { data: detalls } = await supabaseClient
+                .from('agroseguro_sinistres_detall')
+                .select('parcella_agro_id')
+                .in('parcella_agro_id', existents.map(e => e.id));
+            idsAmbSinistre = new Set((detalls || []).map(d => d.parcella_agro_id));
+        }
+
+        const pla = construirPlaImportParcellesPolissa(files, existents, idsAmbSinistre);
+        pla.polissaId = polissaId;
+        pla.campanya = campanya;
+        importPolissaPla = pla;
+
+        const sumaNova = files.reduce((s, f) => s + (f.produccio_kg || 0), 0);
+        const sumaVella = existents.reduce((s, e) => s + (e.produccio_kg || 0), 0);
+        const haNova = files.reduce((s, f) => s + (f.superficie_ha || 0), 0);
+        const haVella = existents.reduce((s, e) => s + (e.superficie_ha || 0), 0);
+        const nUpd = pla.accions.filter(a => a.tipus === 'update' && !a.sense_canvis).length;
+        const nSense = pla.accions.filter(a => a.sense_canvis).length;
+        const nIns = pla.accions.filter(a => a.tipus === 'insert').length;
+        const nSin = pla.accions.filter(a => a.ambSinistre).length;
+
+        let html = `<div style="background:#f5f5f5;border-radius:6px;padding:10px 14px;margin-bottom:10px;font-size:13px;">
+            <strong>${files.length}</strong> parcel·les al fitxer · ${nUpd} s'actualitzen · ${nSense} sense canvis · ${nIns} s'afegeixen<br>
+            Producció: ${formatKg(sumaVella)} → <strong>${formatKg(sumaNova)}</strong> · Superfície: ${haVella.toFixed(2)} → <strong>${haNova.toFixed(2)}</strong> ha
+        </div>`;
+        if (errors.length) html += `<div style="color:#c62828;font-size:12px;">⚠️ Línies no reconegudes:<br>${errors.join('<br>')}</div>`;
+        if (nSin) html += `<div style="color:#c62828;font-size:12px;">⚠️ ${nSin} parcel·les que canvien de recinte o de kg tenen sinistres registrats: el seu detall quedarà associat a la parcel·la actualitzada.</div>`;
+        if (pla.duplicats.length) html += `<div style="color:#c62828;font-size:12px;">⚠️ num_par repetit a SAO: ${pla.duplicats.join(', ')} (només s'actualitza el primer).</div>`;
+        if (pla.sobrants.length) {
+            html += `<div style="color:#e65100;font-size:12px;">ℹ️ A SAO hi ha ${pla.sobrants.length} parcel·les que no són a la pòlissa (no s'esborren; revisa-les): ` +
+                pla.sobrants.map(e => `${e.num_par} (${e.sigpac || '-'}, ${formatKg(e.produccio_kg)})`).join(' · ') + `</div>`;
+        }
+        html += `<div class="table-responsive" style="max-height:260px;overflow:auto;margin-top:8px;"><table class="taula-dades"><thead><tr>
+            <th>Núm.</th><th>Acció</th><th>SIGPAC (SAO → pòlissa)</th><th>kg (SAO → pòlissa)</th><th>ha</th></tr></thead><tbody>`;
+        pla.accions.forEach(a => {
+            const f = a.fila;
+            const e = a.existent;
+            html += `<tr style="${a.sense_canvis ? 'color:#888;' : ''}">
+                <td>${f.num_par}</td>
+                <td>${a.tipus === 'insert' ? '➕ nova' : (a.sense_canvis ? '= igual' : '✏️ actualitza')}</td>
+                <td>${e ? (e.sigpac || '-') + ' → ' : ''}${f.sigpac}</td>
+                <td>${e ? formatKg(e.produccio_kg) + ' → ' : ''}${formatKg(f.produccio_kg)}</td>
+                <td>${e ? (e.superficie_ha || 0).toFixed(2) + ' → ' : ''}${(f.superficie_ha || 0).toFixed(2)}</td></tr>`;
+        });
+        html += '</tbody></table></div>';
+        div.innerHTML = html;
+        botoAplicar.style.display = '';
+    } catch (error) {
+        console.error('Error previsualitzant importació:', error);
+        mostrarNotificacio('❌ Error: ' + error.message, 'error');
+    }
+}
+
+async function aplicarImportParcellesPolissa() {
+    const pla = importPolissaPla;
+    if (!pla) return;
+    const botoAplicar = document.getElementById('boto-aplicar-import-polissa');
+    try {
+        botoAplicar.disabled = true;
+
+        // Parcel·les reals de la campanya, per (re)vincular parcella_id → finca (collita real)
+        const { data: reals } = await supabaseClient
+            .from('parcelles').select('id, nom, sigpac, superficie, finca, campanya').eq('campanya', pla.campanya);
+        const trobarReal = (fila) => {
+            const clau = clauRecinteSigpac(fila.sigpac);
+            const mun = municipiSigpacSAO(fila.sigpac);
+            const candidats = (reals || []).filter(p => {
+                if (clauRecinteSigpac(p.sigpac) !== clau && clauRecinteSigpac(p.nom) !== clau) return false;
+                const mp = municipiSigpacSAO(p.sigpac);
+                return !mun || !mp || mp === mun;
+            });
+            if (candidats.length === 0) return null;
+            candidats.sort((a, b) => Math.abs((a.superficie || 0) - fila.superficie_ha) - Math.abs((b.superficie || 0) - fila.superficie_ha));
+            return candidats[0];
+        };
+
+        let upd = 0, ins = 0, igual = 0;
+        const senseVincle = [];
+        for (const a of pla.accions) {
+            const f = a.fila;
+            if (a.sense_canvis) { igual++; continue; }
+            const dades = {
+                num_par: f.num_par, sigpac: f.sigpac, cultiu_codi: f.cultiu_codi, cultiu_nom: f.cultiu_nom,
+                varietat_codi: f.varietat_codi, superficie_ha: f.superficie_ha, num_unitats: f.num_unitats,
+                produccio_kg: f.produccio_kg, preu_kg: f.preu_kg,
+                capital_assegurat: (f.produccio_kg && f.preu_kg) ? Math.round(f.produccio_kg * f.preu_kg * 100) / 100 : null,
+                data_plantacio: f.any_plantacio ? f.any_plantacio + '-01-01' : null,
+                edat: f.edat, desti: f.desti
+            };
+            const real = trobarReal(f);
+            if (a.tipus === 'update') {
+                if (a.canviaRecinte) {
+                    dades.varietat_nom = null;                 // el nom comercial era d'un altre recinte
+                    dades.parcella_id = real ? real.id : null; // es revincula
+                } else if (!a.existent.parcella_id && real) {
+                    dades.parcella_id = real.id;
+                }
+                const { error } = await supabaseClient.from('agroseguro_parcelles').update(dades).eq('id', a.existent.id);
+                if (error) throw error;
+                upd++;
+            } else {
+                dades.polissa_id = pla.polissaId;
+                dades.campanya = parseInt(pla.campanya);
+                dades.parcella_id = real ? real.id : null;
+                const { error } = await supabaseClient.from('agroseguro_parcelles').insert([dades]);
+                if (error) throw error;
+                ins++;
+            }
+            if (!real && (a.tipus === 'insert' || a.canviaRecinte)) senseVincle.push(f.num_par + ' (' + f.sigpac + ')');
+        }
+
+        let msg = `✅ Importació feta: ${upd} actualitzades, ${ins} afegides, ${igual} sense canvis.`;
+        if (senseVincle.length) msg += ` Sense vincle amb Parcel·les: ${senseVincle.join(', ')}.`;
+        mostrarNotificacio(msg, 'success');
+        if (senseVincle.length) console.warn('Parcel·les sense vincle amb la taula Parcel·les:', senseVincle);
+        importPolissaPla = null;
+        tancarModal('modal-import-polissa');
+        tancarModal('modal-detall-polissa');
+        await obrirModalPolissa(pla.polissaId);
+    } catch (error) {
+        console.error('Error important parcel·les:', error);
+        mostrarNotificacio('❌ Error: ' + error.message, 'error');
+        if (botoAplicar) botoAplicar.disabled = false;
     }
 }
 
