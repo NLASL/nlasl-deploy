@@ -157,6 +157,42 @@ async function carregarReferenciesNpk() {
     return { npkDefault: npkDefault || [], alies: alies || [] };
 }
 
+/** Primer número d'un SIGPAC complet de 6 parts (p.ex. "25900:0:0:23:226:2" → "25900"), o null. */
+function municipiSigpac(text) {
+    const m = (text || '').toString().match(/^\s*(\d+):\d+:\d+:\d+:\d+:\d+\s*$/);
+    return m ? m[1] : null;
+}
+
+/**
+ * Llegeix el registre de sembra del Quadern de Camp (taula cereal_sembrat) d'una campanya,
+ * en el mateix format que fa servir aplicarSembraAPla.
+ */
+async function obtenirSembraCampanya(campanya) {
+    const { data, error } = await supabaseClient
+        .from('cereal_sembrat')
+        .select('cultiu, finca, sigpac, superficie_ha, regadiu')
+        .eq('campanya', campanya)
+        .eq('eliminat', false);
+    if (error) throw error;
+
+    const files = [], errors = [];
+    (data || []).forEach(r => {
+        const m = (r.sigpac || '').toString().match(/(\d+):(\d+):(\d+)\s*$/);
+        if (!m || !r.cultiu) {
+            errors.push((r.finca || '') + ' ' + (r.sigpac || '(sense SIGPAC)') + ' ' + (r.cultiu || '(sense cultiu)'));
+            return;
+        }
+        files.push({
+            clau: (+m[1]) + ':' + (+m[2]) + ':' + (+m[3]),
+            municipi: municipiSigpac(r.sigpac),
+            cultiu: r.cultiu.toString().trim().toUpperCase(),
+            ha: Number(r.superficie_ha) || null,
+            regadiu: r.regadiu === null || r.regadiu === undefined ? undefined : !!r.regadiu
+        });
+    });
+    return { files, errors, total: (data || []).length };
+}
+
 /**
  * Llegeix el text de sembra enganxat. Format, una línia per recinte:
  *     SIGPAC ; CULTIU ; HECTÀREES (opcional)
@@ -173,6 +209,7 @@ function parsejarSembra(text) {
         if (!m || !camps[1]) { errors.push('Línia ' + (i + 1) + ': ' + net); return; }
         files.push({
             clau: (+m[1]) + ':' + (+m[2]) + ':' + (+m[3]),
+            municipi: municipiSigpac(camps[0]),
             cultiu: camps[1].toUpperCase(),
             ha: camps[2] ? (parseFloat(camps[2].replace(',', '.')) || null) : null
         });
@@ -193,8 +230,9 @@ async function aplicarSembraAPla(plaId, campanya, filesSembra, liniesStaging) {
 
     const perClau = {};
     filesSembra.forEach(f => {
-        if (!perClau[f.clau]) perClau[f.clau] = { cultius: [], ha: 0, haComplet: true };
+        if (!perClau[f.clau]) perClau[f.clau] = { cultius: [], ha: 0, haComplet: true, municipi: f.municipi || null, regadiu: undefined };
         const g = perClau[f.clau];
+        if (g.regadiu === undefined && f.regadiu !== undefined) g.regadiu = f.regadiu;
         if (!g.cultius.includes(f.cultiu)) g.cultius.push(f.cultiu);
         if (f.ha === null) g.haComplet = false; else g.ha += f.ha;
     });
@@ -206,15 +244,19 @@ async function aplicarSembraAPla(plaId, campanya, filesSembra, liniesStaging) {
     });
 
     const informe = { actualitzades: 0, afegides: 0, senseParcella: [], superficieDiferent: [],
-        cultiusEnConflicte: [], senseNpk: [] };
+        cultiusEnConflicte: [], senseNpk: [], regimDiferent: [] };
 
     for (const clau of Object.keys(perClau)) {
         const g = perClau[clau];
         const cultiu = g.cultius[0];
         if (g.cultius.length > 1) informe.cultiusEnConflicte.push(clau + ': ' + g.cultius.join(' / '));
 
-        const parcs = parcellesPerClau[clau];
-        if (!parcs) { informe.senseParcella.push(clau + ' (' + cultiu + (g.haComplet ? ', ' + g.ha.toFixed(2) + ' Ha' : '') + ')'); continue; }
+        // Si els dos SIGPAC són complets i el municipi no coincideix, no és la mateixa parcel·la
+        const parcs = (parcellesPerClau[clau] || []).filter(p => {
+            const mp = municipiSigpac(p.sigpac);
+            return !g.municipi || !mp || mp === g.municipi;
+        });
+        if (parcs.length === 0) { informe.senseParcella.push(clau + ' (' + cultiu + (g.haComplet ? ', ' + g.ha.toFixed(2) + ' Ha' : '') + ')'); continue; }
 
         const haParcelles = parcs.reduce((suma, p) => suma + (parseFloat(p.superficie) || 0), 0);
         if (g.haComplet && Math.abs(haParcelles - g.ha) > 0.02) {
@@ -239,16 +281,24 @@ async function aplicarSembraAPla(plaId, campanya, filesSembra, liniesStaging) {
                 informe.actualitzades++;
             }
 
+            const canviaCultiu = normalitzarText(linia.cultiu) !== normalitzarText(cultiu);
+            if (g.regadiu !== undefined && !!g.regadiu !== !!parcella.regadiu) {
+                informe.regimDiferent.push(clau + ': sembra ' + (g.regadiu ? 'regadiu' : 'secà') + ', parcel·la ' + (parcella.regadiu ? 'regadiu' : 'secà'));
+            }
             linia.cultiu = cultiu;
             linia._cultiuPendent = false;
             if (!linia.cultiu_precedent && delsBase) linia.cultiu_precedent = etiquetaCultiuParcella(parcella);
 
             const varietat = normalitzarText(cultiu) === normalitzarText(parcella.cultiu) ? parcella.varietat : '';
             const npk = trobarNpkPerParcella({ cultiu: cultiu, varietat: varietat, regadiu: parcella.regadiu }, npkDefault, alies);
-            linia.rendiment_esperat = npk ? npk.rendiment_kg_ha : null;
-            linia.n_necessari = npk ? npk.n_kg_ha : null;
-            linia.p_necessari = npk ? npk.p2o5_kg_ha : null;
-            linia.k_necessari = npk ? npk.k2o_kg_ha : null;
+            // Si el cultiu no canvia, no es trepitgen els valors que ja hi hagi (només s'omplen els buits)
+            const posar = (camp, valor) => {
+                if (canviaCultiu || linia[camp] === null || linia[camp] === undefined) linia[camp] = valor;
+            };
+            posar('rendiment_esperat', npk ? npk.rendiment_kg_ha : null);
+            posar('n_necessari', npk ? npk.n_kg_ha : null);
+            posar('p_necessari', npk ? npk.p2o5_kg_ha : null);
+            posar('k_necessari', npk ? npk.k2o_kg_ha : null);
             linia._senseNpk = !npk;
             if (!npk) informe.senseNpk.push(cultiu + (parcella.regadiu ? ' (regadiu)' : ' (secà)'));
         }

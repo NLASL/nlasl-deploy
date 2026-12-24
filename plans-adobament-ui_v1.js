@@ -213,7 +213,8 @@ function mostrarDetallPlaAdobament() {
     html += '<div style="margin-bottom:15px; display:flex; align-items:center; gap:10px;">';
     html += '<button class="btn-secondary" onclick="afegirCandidatsLiniesPlaAccio(\'' + pla.id + '\', ' + pla.campanya + ')">⚙️ Afegir línies (regadiu + secà)</button>';
     html += '<button class="btn-secondary" onclick="obrirSelectorAfegirParcellaManual()">➕ Afegir parcel·la manualment</button>';
-    html += '<button class="btn-secondary" onclick="obrirModalSembraAccio()">🌾 Aplicar sembra (cultiu campanya)</button>';
+    html += '<button class="btn-secondary" onclick="importarSembraQuadernAccio()">🌾 Importar sembra del quadern</button>';
+    html += '<button class="btn-secondary" onclick="obrirModalSembraAccio()">📝 Sembra manual (enganxar llista)</button>';
     html += '<button class="btn-secondary" onclick="exportarResumPlaAdobamentCSV()">📥 Exportar CSV</button>';
     html += '<button class="btn-secondary" onclick="exportarPrevisioCultiusCSV()">📊 Previsió cultius (gestoria)</button>';
     html += '<button class="btn-secondary" onclick="imprimirPlaAdobament()">🖨️ Imprimir / PDF per signar</button>';
@@ -794,6 +795,18 @@ function obrirModalSembraAccio() {
     document.body.insertAdjacentHTML('beforeend', html);
 }
 
+function informeSembraText(informe, errors) {
+    let msg = 'Sembra aplicada: ' + informe.actualitzades + ' línies actualitzades, ' + informe.afegides + ' afegides.\n';
+    const bloc = (titol, llista) => { if (llista.length) msg += '\n' + titol + ':\n• ' + llista.join('\n• ') + '\n'; };
+    bloc('⚠️ Sense parcel·la a la base (cal crear-la o importar la DUN)', informe.senseParcella);
+    bloc('⚠️ Superfície diferent entre sembra i parcel·les', informe.superficieDiferent);
+    bloc('⚠️ Règim (regadiu/secà) diferent entre sembra i parcel·la', informe.regimDiferent);
+    bloc('⚠️ Més d\'un cultiu pel mateix recinte (s\'ha usat el primer)', informe.cultiusEnConflicte);
+    bloc('⚠️ Registres no reconeguts (sense SIGPAC o cultiu)', errors);
+    bloc('ℹ️ Sense NPK de referència (omple-ho a la taula)', [...new Set(informe.senseNpk)]);
+    return msg;
+}
+
 async function confirmarSembraAccio() {
     const text = document.getElementById('sembra-text').value;
     const { files, errors } = parsejarSembra(text);
@@ -805,20 +818,34 @@ async function confirmarSembraAccio() {
     try {
         const informe = await aplicarSembraAPla(plaAdobamentActual.id, plaAdobamentActual.campanya, files, liniesPlaStaging);
         tancarModal('modal-sembra-pla');
-
-        let msg = 'Sembra aplicada: ' + informe.actualitzades + ' línies actualitzades, ' + informe.afegides + ' afegides.\n';
-        const bloc = (titol, llista) => { if (llista.length) msg += '\n' + titol + ':\n• ' + llista.join('\n• ') + '\n'; };
-        bloc('⚠️ Sense parcel·la a la base (cal crear-la o importar la DUN)', informe.senseParcella);
-        bloc('⚠️ Superfície diferent entre sembra i parcel·les', informe.superficieDiferent);
-        bloc('⚠️ Més d\'un cultiu pel mateix recinte (s\'ha usat el primer)', informe.cultiusEnConflicte);
-        bloc('⚠️ Línies de format no reconegut', errors);
-        const sensenpk = [...new Set(informe.senseNpk)];
-        bloc('ℹ️ Sense NPK de referència (omple-ho a la taula)', sensenpk);
-        alert(msg);
-
+        alert(informeSembraText(informe, errors));
         mostrarDetallPlaAdobament();
     } catch (error) {
         mostrarNotificacio('Error aplicant la sembra: ' + error.message, 'error');
+    }
+}
+
+/**
+ * Importa la sembra de la campanya del pla directament des del Quadern de Camp
+ * (taula cereal_sembrat), sense copiar res a mà.
+ */
+async function importarSembraQuadernAccio() {
+    const campanya = plaAdobamentActual.campanya;
+    try {
+        const { files, errors, total } = await obtenirSembraCampanya(campanya);
+        if (total === 0) {
+            mostrarNotificacio('El quadern no té sembra registrada per a la campanya ' + campanya + '.', 'warning');
+            return;
+        }
+        const ha = files.reduce((suma, f) => suma + (f.ha || 0), 0);
+        if (!confirm('Importar ' + files.length + ' recintes (' + ha.toFixed(2) + ' Ha) de la sembra ' + campanya +
+            ' del quadern?\nEs canviarà el cultiu de les línies afectades i s\'ompliran els valors buits (res es guarda fins que premis "Guardar canvis").')) return;
+
+        const informe = await aplicarSembraAPla(plaAdobamentActual.id, campanya, files, liniesPlaStaging);
+        alert(informeSembraText(informe, errors));
+        mostrarDetallPlaAdobament();
+    } catch (error) {
+        mostrarNotificacio('Error important la sembra: ' + error.message, 'error');
     }
 }
 
